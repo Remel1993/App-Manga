@@ -21,6 +21,8 @@ interface ExportModalProps {
   timelapseCount: number;
   leftHanded: boolean;
   onToggleLeftHanded: () => void;
+  transparentPng: boolean;
+  onToggleTransparentPng: () => void;
   onExportPng: () => void;
   onExportJpg: () => void;
   onExportPdf: () => void;
@@ -48,6 +50,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   timelapseCount,
   leftHanded,
   onToggleLeftHanded,
+  transparentPng,
+  onToggleTransparentPng,
   onExportPng,
   onExportJpg,
   onExportPdf,
@@ -120,6 +124,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 <span>PDF (1 pág.)</span>
               </button>
             </div>
+
+            <label className="flex items-center justify-between pt-1 cursor-pointer text-neutral-700 dark:text-neutral-300">
+              <span>Exportar PNG con fondo transparente (sin relleno blanco)</span>
+              <input
+                type="checkbox"
+                checked={transparentPng}
+                onChange={onToggleTransparentPng}
+                className="w-4 h-4 accent-blue-600 rounded"
+              />
+            </label>
 
             {pageCount > 1 && (
               <button

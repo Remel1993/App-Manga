@@ -12,8 +12,11 @@ import type {
   SpeechItem,
   ToolId,
   TracingConfig,
+  TransformBoxInfo,
+  TransformControlInfo,
 } from '../types/studio';
 import {
+  computeMagicWandMask,
   computeStrokeOpacity,
   computeStrokeWidth,
   computeSymmetryPoints,
@@ -37,7 +40,14 @@ import {
   handleTouchPointerUpOrCancel,
   type TouchGestureState,
 } from '../utils/touchGesture';
-import { CanvasOverlays } from './CanvasOverlays';
+import { CanvasOverlays, type TransformHandleMode } from './CanvasOverlays';
+
+export interface CanvasTransformApi {
+  startTransform: () => void;
+  updateTransform: (patch: { scalePct?: number; angleDeg?: number }) => void;
+  commitTransform: () => void;
+  cancelTransform: () => void;
+}
 
 interface CanvasStageProps {
   width: number;
@@ -50,12 +60,14 @@ interface CanvasStageProps {
   color: string;
   brush: BrushSettings;
   colorFilter: ColorFilterMode;
+  bwThreshold: number;
   zoom: number;
   pan: { x: number; y: number };
   rotationDeg: number;
   flippedH: boolean;
   onChangeZoom: (z: number) => void;
   onChangePan: (p: { x: number; y: number }) => void;
+  onChangeRotation: (r: number) => void;
   onPickColor: (hex: string) => void;
   onCommitHistory: (label: string) => void;
   onUndoGesture?: () => void;
@@ -79,6 +91,10 @@ interface CanvasStageProps {
   onUpdateSpeech: (id: string, patch: Partial<SpeechItem>) => void;
   lassoPolygon: Array<{ x: number; y: number }>;
   onChangeLassoPolygon: (poly: Array<{ x: number; y: number }>) => void;
+  selectionMask: Uint8Array | null;
+  onChangeSelectionMask: (mask: Uint8Array | null) => void;
+  onTransformStateChange?: (info: TransformControlInfo | null) => void;
+  transformApiRef?: React.MutableRefObject<CanvasTransformApi | null>;
   onNotifyBlocked?: (msg: string) => void;
 }
 
@@ -93,12 +109,14 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   color,
   brush,
   colorFilter,
+  bwThreshold,
   zoom,
   pan,
   rotationDeg,
   flippedH,
   onChangeZoom,
   onChangePan,
+  onChangeRotation,
   onPickColor,
   onCommitHistory,
   onUndoGesture,
@@ -122,18 +140,52 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   onUpdateSpeech,
   lassoPolygon,
   onChangeLassoPolygon,
+  selectionMask,
+  onChangeSelectionMask,
+  onTransformStateChange,
+  transformApiRef,
   onNotifyBlocked,
 }) => {
   const viewportRef = useRef<HTMLDivElement>(null);
   const displayCanvasRef = useRef<HTMLCanvasElement>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
+  const selectionOverlayRef = useRef<HTMLCanvasElement>(null);
+  const maskAlphaCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const clipScratchRef = useRef<HTMLCanvasElement | null>(null);
 
   const [isDrawing, setIsDrawing] = useState(false);
   const [spacePanning, setSpacePanning] = useState(false);
+  const [hoverCursor, setHoverCursor] = useState<{ x: number; y: number } | null>(null);
+  const [transformBox, setTransformBox] = useState<TransformBoxInfo | null>(null);
   const [curveStep, setCurveStep] = useState<{
     start: { x: number; y: number };
     end: { x: number; y: number };
+  } | null>(null);
+
+  const smudgeCarryRef = useRef<{
+    r: Float32Array;
+    g: Float32Array;
+    b: Float32Array;
+    a: Float32Array;
+    radius: number;
+  } | null>(null);
+
+  const maskPreStrokeRef = useRef<{
+    layerId: string;
+    imageData: ImageData;
+  } | null>(null);
+
+  const floatingTransformRef = useRef<{
+    layerId: string;
+    preLayerSnapshot: ImageData;
+    patchCanvas: HTMLCanvasElement;
+    origW: number;
+    origH: number;
+    cx: number;
+    cy: number;
+    scaleX: number;
+    scaleY: number;
+    angleDeg: number;
   } | null>(null);
 
   const strokeStateRef = useRef<{
@@ -184,11 +236,15 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) {
+      if (e.code === 'Space' && !['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) {
         e.preventDefault();
         setSpacePanning(true);
       }
       if (e.key === 'Escape') {
+        if (floatingTransformRef.current) {
+          cancelTransform();
+          return;
+        }
         if (curveStep) {
           setCurveStep(null);
           clearPreview();
@@ -196,6 +252,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         if (lassoPolygon.length > 0) {
           onChangeLassoPolygon([]);
         }
+        if (selectionMask) {
+          onChangeSelectionMask(null);
+        }
+      }
+      if (e.key === 'Enter' && floatingTransformRef.current && !['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) {
+        e.preventDefault();
+        commitTransform();
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -209,7 +272,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [curveStep, lassoPolygon.length]);
+  }, [curveStep, lassoPolygon.length, selectionMask]);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -218,8 +281,19 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       const { zoom: curZoom, pan: curPan, onChangeZoom: setZ, onChangePan: setP } = wheelViewRef.current;
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
-        const delta = e.deltaY > 0 ? -0.1 : 0.1;
-        setZ(Math.max(0.25, Math.min(4, Number((curZoom + delta).toFixed(2)))));
+        const rect = el.getBoundingClientRect();
+        const dx = e.clientX - (rect.left + rect.width / 2);
+        const dy = e.clientY - (rect.top + rect.height / 2);
+        const factor = Math.exp(-e.deltaY * 0.0022);
+        const nextZoom = Math.max(0.1, Math.min(32, Number((curZoom * factor).toFixed(3))));
+        if (nextZoom !== curZoom) {
+          const ratio = nextZoom / curZoom;
+          setZ(nextZoom);
+          setP({
+            x: dx - (dx - curPan.x) * ratio,
+            y: dy - (dy - curPan.y) * ratio,
+          });
+        }
       } else {
         setP({
           x: curPan.x - e.deltaX * 0.6,
@@ -296,6 +370,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     if (strokeStateRef.current.active || strokeStateRef.current.panning) {
       rollbackInProgressStroke();
     }
+    if (tool !== 'transform' && floatingTransformRef.current) {
+      commitTransform();
+    }
   }, [tool, activeLayerId]);
 
   const cancelScheduledPreview = () => {
@@ -363,6 +440,332 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   useEffect(() => {
     compositeLayers();
   }, [layers, width, height, renderTick]);
+
+  // Render Magic Wand selection mask overlay & hardware clipping alpha canvas
+  useEffect(() => {
+    const overlay = selectionOverlayRef.current;
+    const oCtx = overlay?.getContext('2d');
+    if (!oCtx || !overlay) return;
+    oCtx.clearRect(0, 0, width, height);
+
+    if (!selectionMask || selectionMask.length !== width * height) {
+      maskAlphaCanvasRef.current = null;
+      return;
+    }
+
+    if (
+      !maskAlphaCanvasRef.current ||
+      maskAlphaCanvasRef.current.width !== width ||
+      maskAlphaCanvasRef.current.height !== height
+    ) {
+      maskAlphaCanvasRef.current = document.createElement('canvas');
+      maskAlphaCanvasRef.current.width = width;
+      maskAlphaCanvasRef.current.height = height;
+    }
+    const alphaCtx = maskAlphaCanvasRef.current.getContext('2d');
+    const alphaImg = new ImageData(width, height);
+    const overImg = new ImageData(width, height);
+    const ad = alphaImg.data;
+    const od = overImg.data;
+
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const p = y * width + x;
+        if (!selectionMask[p]) continue;
+        const i = p * 4;
+        ad[i] = 255;
+        ad[i + 1] = 255;
+        ad[i + 2] = 255;
+        ad[i + 3] = 255;
+
+        const isEdge =
+          x === 0 ||
+          x === width - 1 ||
+          y === 0 ||
+          y === height - 1 ||
+          !selectionMask[p - 1] ||
+          !selectionMask[p + 1] ||
+          !selectionMask[p - width] ||
+          !selectionMask[p + width];
+
+        if (isEdge) {
+          const dash = ((x + y) >> 2) % 2 === 0;
+          od[i] = dash ? 37 : 255;
+          od[i + 1] = dash ? 99 : 255;
+          od[i + 2] = dash ? 235 : 255;
+          od[i + 3] = 235;
+        } else {
+          od[i] = 37;
+          od[i + 1] = 99;
+          od[i + 2] = 235;
+          od[i + 3] = 42;
+        }
+      }
+    }
+    alphaCtx?.putImageData(alphaImg, 0, 0);
+    oCtx.putImageData(overImg, 0, 0);
+  }, [selectionMask, width, height]);
+
+  const applyLassoClip = (ctx: CanvasRenderingContext2D) => {
+    if (lassoPolygon.length > 2) {
+      ctx.beginPath();
+      ctx.moveTo(lassoPolygon[0].x, lassoPolygon[0].y);
+      for (let i = 1; i < lassoPolygon.length; i++) {
+        ctx.lineTo(lassoPolygon[i].x, lassoPolygon[i].y);
+      }
+      ctx.closePath();
+      ctx.clip();
+    }
+  };
+
+  const enforceSelectionMaskRect = (
+    ctx: CanvasRenderingContext2D,
+    preImg: ImageData,
+    rx = 0,
+    ry = 0,
+    rw = width,
+    rh = height
+  ) => {
+    if (!selectionMask || selectionMask.length !== width * height) return;
+    const x0 = Math.max(0, Math.floor(rx));
+    const y0 = Math.max(0, Math.floor(ry));
+    const x1 = Math.min(width, Math.ceil(rx + rw));
+    const y1 = Math.min(height, Math.ceil(ry + rh));
+    if (x1 <= x0 || y1 <= y0) return;
+    const boxW = x1 - x0;
+    const boxH = y1 - y0;
+    const cur = ctx.getImageData(x0, y0, boxW, boxH);
+    const cd = cur.data;
+    const pd = preImg.data;
+    for (let yy = 0; yy < boxH; yy++) {
+      const cy = y0 + yy;
+      for (let xx = 0; xx < boxW; xx++) {
+        const cx = x0 + xx;
+        const p = cy * width + cx;
+        if (selectionMask[p] === 0) {
+          const ci = (yy * boxW + xx) * 4;
+          const pi = p * 4;
+          cd[ci] = pd[pi];
+          cd[ci + 1] = pd[pi + 1];
+          cd[ci + 2] = pd[pi + 2];
+          cd[ci + 3] = pd[pi + 3];
+        }
+      }
+    }
+    ctx.putImageData(cur, x0, y0);
+  };
+
+  // Floating Transform Helpers
+  const renderTransformPreview = (ft: NonNullable<typeof floatingTransformRef.current>) => {
+    const pCtx = previewCanvasRef.current?.getContext('2d');
+    if (pCtx) {
+      pCtx.clearRect(0, 0, width, height);
+      pCtx.save();
+      pCtx.translate(ft.cx, ft.cy);
+      pCtx.rotate((ft.angleDeg * Math.PI) / 180);
+      pCtx.scale(ft.scaleX, ft.scaleY);
+      pCtx.drawImage(ft.patchCanvas, -ft.origW / 2, -ft.origH / 2);
+      pCtx.restore();
+    }
+    setTransformBox({
+      cx: ft.cx,
+      cy: ft.cy,
+      width: ft.origW,
+      height: ft.origH,
+      scaleX: ft.scaleX,
+      scaleY: ft.scaleY,
+      angleDeg: ft.angleDeg,
+    });
+    onTransformStateChange?.({
+      active: true,
+      scalePct: Math.round(((ft.scaleX + ft.scaleY) / 2) * 100),
+      angleDeg: Math.round(ft.angleDeg),
+    });
+  };
+
+  const startTransform = () => {
+    if (floatingTransformRef.current) return;
+    const target = getActiveLayerContext();
+    if (!target) return;
+    const srcImg = target.ctx.getImageData(0, 0, width, height);
+    const preLayerSnapshot = new ImageData(new Uint8ClampedArray(srcImg.data), width, height);
+    const hasMask = Boolean(selectionMask && selectionMask.length === width * height);
+    const hasLasso = lassoPolygon.length > 2;
+
+    let minX = width;
+    let minY = height;
+    let maxX = -1;
+    let maxY = -1;
+    const included = new Uint8Array(width * height);
+
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const p = y * width + x;
+        if (srcImg.data[p * 4 + 3] === 0) continue;
+        if (hasMask && selectionMask![p] === 0) continue;
+        if (hasLasso && !isPointInPolygon(x, y, lassoPolygon)) continue;
+        included[p] = 1;
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      }
+    }
+
+    if (maxX < minX || maxY < minY) {
+      onNotifyBlocked?.('La capa o selección actual no tiene contenido para transformar.');
+      return;
+    }
+
+    const patchW = maxX - minX + 1;
+    const patchH = maxY - minY + 1;
+    const patchCanvas = document.createElement('canvas');
+    patchCanvas.width = patchW;
+    patchCanvas.height = patchH;
+    const patchCtx = patchCanvas.getContext('2d')!;
+    const patchImg = patchCtx.createImageData(patchW, patchH);
+
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const p = y * width + x;
+        if (!included[p]) continue;
+        const si = p * 4;
+        const di = ((y - minY) * patchW + (x - minX)) * 4;
+        patchImg.data[di] = srcImg.data[si];
+        patchImg.data[di + 1] = srcImg.data[si + 1];
+        patchImg.data[di + 2] = srcImg.data[si + 2];
+        patchImg.data[di + 3] = srcImg.data[si + 3];
+        srcImg.data[si] = 0;
+        srcImg.data[si + 1] = 0;
+        srcImg.data[si + 2] = 0;
+        srcImg.data[si + 3] = 0;
+      }
+    }
+
+    target.ctx.putImageData(srcImg, 0, 0);
+    patchCtx.putImageData(patchImg, 0, 0);
+    compositeLayers();
+
+    const ft = {
+      layerId: target.layer.id,
+      preLayerSnapshot,
+      patchCanvas,
+      origW: patchW,
+      origH: patchH,
+      cx: minX + patchW / 2,
+      cy: minY + patchH / 2,
+      scaleX: 1,
+      scaleY: 1,
+      angleDeg: 0,
+    };
+    floatingTransformRef.current = ft;
+    renderTransformPreview(ft);
+  };
+
+  const updateTransformControls = (patch: { scalePct?: number; angleDeg?: number }) => {
+    const ft = floatingTransformRef.current;
+    if (!ft) return;
+    if (patch.scalePct !== undefined) {
+      const s = Math.max(0.2, Math.min(3.5, patch.scalePct / 100));
+      ft.scaleX = s;
+      ft.scaleY = s;
+    }
+    if (patch.angleDeg !== undefined) {
+      ft.angleDeg = patch.angleDeg;
+    }
+    renderTransformPreview(ft);
+  };
+
+  const commitTransform = () => {
+    const ft = floatingTransformRef.current;
+    if (!ft) return;
+    const c = layerCanvasesRef.current.get(ft.layerId);
+    const ctx = c?.getContext('2d', { willReadFrequently: true });
+    if (ctx) {
+      const layer = layers.find((l) => l.id === ft.layerId);
+      ctx.save();
+      if (layer?.alphaLock) ctx.globalCompositeOperation = 'source-atop';
+      ctx.translate(ft.cx, ft.cy);
+      ctx.rotate((ft.angleDeg * Math.PI) / 180);
+      ctx.scale(ft.scaleX, ft.scaleY);
+      ctx.drawImage(ft.patchCanvas, -ft.origW / 2, -ft.origH / 2);
+      ctx.restore();
+    }
+    floatingTransformRef.current = null;
+    clearPreview();
+    setTransformBox(null);
+    onTransformStateChange?.(null);
+    compositeLayers();
+    onCommitHistory('Transformar');
+  };
+
+  const cancelTransform = () => {
+    const ft = floatingTransformRef.current;
+    if (!ft) return;
+    const c = layerCanvasesRef.current.get(ft.layerId);
+    const ctx = c?.getContext('2d', { willReadFrequently: true });
+    if (ctx) {
+      ctx.putImageData(ft.preLayerSnapshot, 0, 0);
+    }
+    floatingTransformRef.current = null;
+    clearPreview();
+    setTransformBox(null);
+    onTransformStateChange?.(null);
+    compositeLayers();
+  };
+
+  if (transformApiRef) {
+    transformApiRef.current = {
+      startTransform,
+      updateTransform: updateTransformControls,
+      commitTransform,
+      cancelTransform,
+    };
+  }
+
+  const handleTransformHandleDown = (mode: TransformHandleMode, e: React.PointerEvent) => {
+    const ft = floatingTransformRef.current;
+    if (!ft) return;
+    const startPt = mapPointer(e.clientX, e.clientY, 0.5, e.pointerType);
+    const initCx = ft.cx;
+    const initCy = ft.cy;
+    const initScaleX = ft.scaleX;
+    const initScaleY = ft.scaleY;
+    const initAngle = ft.angleDeg;
+    const startDist = Math.max(8, Math.hypot(startPt.x - initCx, startPt.y - initCy));
+    const startTheta = Math.atan2(startPt.y - initCy, startPt.x - initCx);
+
+    const onMove = (ev: PointerEvent) => {
+      const activeFt = floatingTransformRef.current;
+      if (!activeFt) return;
+      const curPt = mapPointer(ev.clientX, ev.clientY, 0.5, ev.pointerType);
+      if (mode === 'move') {
+        activeFt.cx = initCx + (curPt.x - startPt.x);
+        activeFt.cy = initCy + (curPt.y - startPt.y);
+      } else if (mode === 'rotate') {
+        const curTheta = Math.atan2(curPt.y - initCy, curPt.x - initCx);
+        let deg = Math.round(initAngle + ((curTheta - startTheta) * 180) / Math.PI);
+        while (deg > 180) deg -= 360;
+        while (deg < -180) deg += 360;
+        activeFt.angleDeg = deg;
+      } else {
+        const curDist = Math.max(4, Math.hypot(curPt.x - initCx, curPt.y - initCy));
+        const ratio = curDist / startDist;
+        activeFt.scaleX = Math.max(0.15, Math.min(4, initScaleX * ratio));
+        activeFt.scaleY = Math.max(0.15, Math.min(4, initScaleY * ratio));
+      }
+      renderTransformPreview(activeFt);
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
 
   const createScreentonePattern = (ctx: CanvasRenderingContext2D): CanvasPattern | string => {
     const density = Math.max(4, Math.round(brush.screentoneDensity));
@@ -513,6 +916,124 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     return pt;
   };
 
+  const initSmudgeCarry = (ctx: CanvasRenderingContext2D, pt: Point, radius: number) => {
+    const r = Math.max(3, Math.round(radius));
+    const side = r * 2 + 1;
+    const len = side * side;
+    const carry = {
+      r: new Float32Array(len),
+      g: new Float32Array(len),
+      b: new Float32Array(len),
+      a: new Float32Array(len),
+      radius: r,
+    };
+    const bx = Math.max(0, Math.floor(pt.x - r));
+    const by = Math.max(0, Math.floor(pt.y - r));
+    const bx2 = Math.min(width - 1, Math.floor(pt.x + r));
+    const by2 = Math.min(height - 1, Math.floor(pt.y + r));
+    if (bx2 >= bx && by2 >= by) {
+      const img = ctx.getImageData(bx, by, bx2 - bx + 1, by2 - by + 1);
+      const bw = bx2 - bx + 1;
+      for (let dy = -r; dy <= r; dy++) {
+        const cy = Math.floor(pt.y) + dy;
+        if (cy < by || cy > by2) continue;
+        for (let dx = -r; dx <= r; dx++) {
+          const cx = Math.floor(pt.x) + dx;
+          if (cx < bx || cx > bx2) continue;
+          const ci = (dy + r) * side + (dx + r);
+          const pi = ((cy - by) * bw + (cx - bx)) * 4;
+          carry.r[ci] = img.data[pi];
+          carry.g[ci] = img.data[pi + 1];
+          carry.b[ci] = img.data[pi + 2];
+          carry.a[ci] = img.data[pi + 3];
+        }
+      }
+    }
+    smudgeCarryRef.current = carry;
+  };
+
+  const applySmudgeSegment = (
+    ctx: CanvasRenderingContext2D,
+    from: Point,
+    to: Point,
+    strokeW: number,
+    alphaLock?: boolean
+  ) => {
+    if (!smudgeCarryRef.current) {
+      initSmudgeCarry(ctx, from, strokeW / 2);
+    }
+    const carry = smudgeCarryRef.current;
+    if (!carry) return;
+    const r = carry.radius;
+    const side = r * 2 + 1;
+    const bx = Math.max(0, Math.floor(Math.min(from.x, to.x) - r - 2));
+    const by = Math.max(0, Math.floor(Math.min(from.y, to.y) - r - 2));
+    const bx2 = Math.min(width - 1, Math.ceil(Math.max(from.x, to.x) + r + 2));
+    const by2 = Math.min(height - 1, Math.ceil(Math.max(from.y, to.y) + r + 2));
+    if (bx2 < bx || by2 < by) return;
+
+    const bw = bx2 - bx + 1;
+    const bh = by2 - by + 1;
+    const img = ctx.getImageData(bx, by, bw, bh);
+    const data = img.data;
+    const dist = Math.hypot(to.x - from.x, to.y - from.y);
+    const stepPx = Math.max(1.5, r * 0.35);
+    const steps = Math.max(1, Math.ceil(dist / stepPx));
+    const baseStrength = Math.min(0.86, 0.35 + brush.opacity * 0.5);
+    const hasLasso = lassoPolygon.length > 2;
+
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps;
+      const sx = Math.round(from.x + (to.x - from.x) * t);
+      const sy = Math.round(from.y + (to.y - from.y) * t);
+
+      for (let dy = -r; dy <= r; dy++) {
+        const py = sy + dy;
+        if (py < by || py > by2) continue;
+        for (let dx = -r; dx <= r; dx++) {
+          const px = sx + dx;
+          if (px < bx || px > bx2) continue;
+          const d2 = dx * dx + dy * dy;
+          if (d2 > r * r) continue;
+          if (hasLasso && !isPointInPolygon(px, py, lassoPolygon)) continue;
+
+          const falloff = 1 - Math.sqrt(d2) / (r + 0.001);
+          const blend = baseStrength * falloff;
+          const ci = (dy + r) * side + (dx + r);
+          const pi = ((py - by) * bw + (px - bx)) * 4;
+
+          const daN = data[pi + 3] / 255;
+          const caN = carry.a[ci] / 255;
+          if (daN === 0 && caN === 0) continue;
+
+          const pDr = data[pi] * daN;
+          const pDg = data[pi + 1] * daN;
+          const pDb = data[pi + 2] * daN;
+          const pCr = carry.r[ci] * caN;
+          const pCg = carry.g[ci] * caN;
+          const pCb = carry.b[ci] * caN;
+
+          const outA = daN * (1 - blend) + caN * blend;
+          if (outA > 0.004) {
+            data[pi] = Math.max(0, Math.min(255, Math.round((pDr * (1 - blend) + pCr * blend) / outA)));
+            data[pi + 1] = Math.max(0, Math.min(255, Math.round((pDg * (1 - blend) + pCg * blend) / outA)));
+            data[pi + 2] = Math.max(0, Math.min(255, Math.round((pDb * (1 - blend) + pCb * blend) / outA)));
+          }
+          if (!alphaLock) {
+            data[pi + 3] = Math.max(0, Math.min(255, Math.round(outA * 255)));
+          }
+
+          // Update carry buffer gradually from canvas pixels
+          carry.r[ci] = carry.r[ci] * 0.7 + data[pi] * 0.3;
+          carry.g[ci] = carry.g[ci] * 0.7 + data[pi + 1] * 0.3;
+          carry.b[ci] = carry.b[ci] * 0.7 + data[pi + 2] * 0.3;
+          carry.a[ci] = carry.a[ci] * 0.7 + data[pi + 3] * 0.3;
+        }
+      }
+    }
+    ctx.putImageData(img, bx, by);
+  };
+
   const drawSingleSegment = (
     ctx: CanvasRenderingContext2D,
     from: Point,
@@ -527,7 +1048,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       midP,
       brush.pressureEnabled,
       to.tiltX ?? 0,
-      to.tiltY ?? 0
+      to.tiltY ?? 0,
+      brush.pressureGamma
     );
     const strokeAlpha = computeStrokeOpacity(
       activeTool,
@@ -536,7 +1058,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       brush.pressureEnabled
     );
 
+    if (activeTool === 'smudge') {
+      applySmudgeSegment(ctx, from, to, strokeW, alphaLock);
+      return;
+    }
+
     ctx.save();
+    applyLassoClip(ctx);
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
@@ -629,8 +1157,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       return;
     }
 
+    const effectiveColor = activeTool === 'whiteink' ? '#FFFFFF' : color;
     ctx.globalAlpha = strokeAlpha;
-    ctx.strokeStyle = color;
+    ctx.strokeStyle = effectiveColor;
     ctx.lineWidth = strokeW;
 
     if (brush.strokePattern !== 'solid') {
@@ -647,20 +1176,41 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
 
     if (activeTool === 'brush') {
-      ctx.shadowColor = color;
+      ctx.shadowColor = effectiveColor;
       ctx.shadowBlur = Math.max(1, strokeW * 0.25);
-    } else if (activeTool === 'pencil') {
-      ctx.globalAlpha = strokeAlpha * 0.85;
+    } else if (activeTool === 'fudepen') {
+      ctx.fillStyle = effectiveColor;
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.lineTo(to.x, to.y);
+      ctx.stroke();
+      // Dry-brush sumi bristle accents at edges
+      if (midP < 0.62) {
+        const perp = Math.atan2(to.y - from.y, to.x - from.x) + Math.PI / 2;
+        const off = strokeW * 0.38;
+        ctx.globalAlpha = strokeAlpha * 0.45;
+        ctx.lineWidth = Math.max(0.6, strokeW * 0.22);
+        ctx.beginPath();
+        ctx.moveTo(from.x + Math.cos(perp) * off, from.y + Math.sin(perp) * off);
+        ctx.lineTo(to.x + Math.cos(perp) * off, to.y + Math.sin(perp) * off);
+        ctx.stroke();
+      }
+      ctx.restore();
+      return;
+    } else if (activeTool === 'pencil' || activeTool === 'bluepencil' || activeTool === 'mechpencil') {
+      const toothAlpha = activeTool === 'bluepencil' ? 0.72 : activeTool === 'mechpencil' ? 0.94 : 0.85;
+      const jitterScale = activeTool === 'bluepencil' ? 0.65 : activeTool === 'mechpencil' ? 0.18 : 0.5;
+      ctx.globalAlpha = strokeAlpha * toothAlpha;
       const dist = Math.hypot(to.x - from.x, to.y - from.y);
-      const steps = Math.max(1, Math.ceil(dist / 2));
-      ctx.fillStyle = color;
+      const steps = Math.max(1, Math.ceil(dist / 1.8));
+      ctx.fillStyle = effectiveColor;
       for (let i = 0; i <= steps; i++) {
         const t = i / steps;
         const gx = from.x + (to.x - from.x) * t;
         const gy = from.y + (to.y - from.y) * t;
-        const jitter = Math.sin(gx * 1.7 + gy * 3.1) * 0.5 * Math.min(2, strokeW * 0.3);
+        const jitter = Math.sin(gx * 1.7 + gy * 3.1) * jitterScale * Math.min(2.2, strokeW * 0.3);
         ctx.beginPath();
-        ctx.arc(gx + jitter, gy - jitter, strokeW * 0.45, 0, Math.PI * 2);
+        ctx.arc(gx + jitter, gy - jitter, Math.max(0.35, strokeW * 0.45), 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
@@ -689,24 +1239,41 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
     if (!isSym) {
       drawSingleSegment(ctx, from, to, activeTool, alphaLock);
-      return;
+    } else {
+      const fromPts = computeSymmetryPoints(from, width, height, guideType, perspective.radialAxes);
+      const toPts = computeSymmetryPoints(to, width, height, guideType, perspective.radialAxes);
+      for (let i = 0; i < fromPts.length; i++) {
+        drawSingleSegment(ctx, fromPts[i], toPts[i], activeTool, alphaLock);
+      }
     }
 
-    const fromPts = computeSymmetryPoints(from, width, height, guideType, perspective.radialAxes);
-    const toPts = computeSymmetryPoints(to, width, height, guideType, perspective.radialAxes);
-    for (let i = 0; i < fromPts.length; i++) {
-      drawSingleSegment(ctx, fromPts[i], toPts[i], activeTool, alphaLock);
+    if (selectionMask && maskPreStrokeRef.current && maskPreStrokeRef.current.layerId === activeLayerId) {
+      const pad = Math.max(8, brush.size * 2.2);
+      const minX = Math.min(from.x, to.x) - pad;
+      const minY = Math.min(from.y, to.y) - pad;
+      const maxX = Math.max(from.x, to.x) + pad;
+      const maxY = Math.max(from.y, to.y) + pad;
+      if (!isSym) {
+        enforceSelectionMaskRect(ctx, maskPreStrokeRef.current.imageData, minX, minY, maxX - minX, maxY - minY);
+      } else {
+        enforceSelectionMaskRect(ctx, maskPreStrokeRef.current.imageData, 0, 0, width, height);
+      }
     }
   };
 
   const TAPERABLE_TOOLS: ToolId[] = [
     'pencil',
+    'bluepencil',
+    'mechpencil',
     'brush',
     'marker',
     'calligraphy',
     'gpen',
     'marupen',
     'kabura',
+    'schoolpen',
+    'fudepen',
+    'whiteink',
   ];
 
   const renderTaperedBranch = (
@@ -717,16 +1284,26 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     isPreview?: boolean
   ) => {
     if (points.length === 0) return;
+    const effectiveColor = activeTool === 'whiteink' ? '#FFFFFF' : color;
     ctx.save();
+    applyLassoClip(ctx);
     if (alphaLock) {
       ctx.globalCompositeOperation = 'source-atop';
     }
-    ctx.fillStyle = color;
-    ctx.strokeStyle = color;
+    ctx.fillStyle = effectiveColor;
+    ctx.strokeStyle = effectiveColor;
 
     if (points.length === 1) {
       const p0 = points[0];
-      const w0 = computeStrokeWidth(activeTool, brush.size, p0.pressure, brush.pressureEnabled, p0.tiltX, p0.tiltY);
+      const w0 = computeStrokeWidth(
+        activeTool,
+        brush.size,
+        p0.pressure,
+        brush.pressureEnabled,
+        p0.tiltX,
+        p0.tiltY,
+        brush.pressureGamma
+      );
       const a0 = computeStrokeOpacity(activeTool, brush.opacity, p0.pressure, brush.pressureEnabled);
       ctx.globalAlpha = a0;
       ctx.beginPath();
@@ -747,11 +1324,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     const stepPx = isPreview ? Math.max(baseStep, totalLen / 280) : baseStep;
 
     // Batch shapes into minimal beginPath()+fill() passes for 60fps performance
-    if (activeTool === 'pencil') {
+    if (activeTool === 'pencil' || activeTool === 'bluepencil' || activeTool === 'mechpencil') {
+      const alphaScale = activeTool === 'bluepencil' ? 0.78 : activeTool === 'mechpencil' ? 1.05 : 1;
+      const jitterScale = activeTool === 'bluepencil' ? 0.62 : activeTool === 'mechpencil' ? 0.16 : 0.45;
       const buckets: Array<{ alpha: number; circles: Array<{ x: number; y: number; r: number }> }> = [
-        { alpha: brush.opacity * 0.48, circles: [] },
-        { alpha: brush.opacity * 0.74, circles: [] },
-        { alpha: brush.opacity * 0.92, circles: [] },
+        { alpha: Math.min(1, brush.opacity * 0.48 * alphaScale), circles: [] },
+        { alpha: Math.min(1, brush.opacity * 0.74 * alphaScale), circles: [] },
+        { alpha: Math.min(1, brush.opacity * 0.92 * alphaScale), circles: [] },
       ];
 
       for (let i = 1; i < points.length; i++) {
@@ -783,10 +1362,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               p,
               brush.pressureEnabled,
               b.tiltX ?? 0,
-              b.tiltY ?? 0
+              b.tiltY ?? 0,
+              brush.pressureGamma
             ) * taper;
-          const jitter = Math.sin(x * 1.7 + y * 3.1) * 0.45 * Math.min(1.6, w * 0.28);
-          const r = Math.max(0.4, w * 0.48);
+          const jitter = Math.sin(x * 1.7 + y * 3.1) * jitterScale * Math.min(1.8, w * 0.28);
+          const r = Math.max(0.35, w * 0.48);
           const bucketIdx = taper < 0.38 ? 0 : taper < 0.72 ? 1 : 2;
           buckets[bucketIdx].circles.push({ x: x + jitter, y: y - jitter, r });
         }
@@ -839,7 +1419,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               p,
               brush.pressureEnabled,
               b.tiltX ?? 0,
-              b.tiltY ?? 0
+              b.tiltY ?? 0,
+              brush.pressureGamma
             ) * taper;
           const rx = Math.max(0.5, w * 0.72);
           const ry = Math.max(0.45, w * 0.22);
@@ -853,6 +1434,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
 
     // Solid / ink brushes: single batched path fill (smooth opacity & blazingly fast)
+    const dryBristles: Array<{ x: number; y: number; r: number }> = [];
     ctx.globalAlpha = brush.opacity;
     ctx.beginPath();
     for (let i = 1; i < points.length; i++) {
@@ -860,6 +1442,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       const b = points[i];
       const segLen = cumDist[i] - cumDist[i - 1];
       const steps = Math.max(1, Math.ceil(segLen / stepPx));
+      const segAngle = Math.atan2(b.y - a.y, b.x - a.x) + Math.PI / 2;
 
       for (let s = 0; s <= steps; s++) {
         const t = s / steps;
@@ -884,14 +1467,35 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             p,
             brush.pressureEnabled,
             b.tiltX ?? 0,
-            b.tiltY ?? 0
+            b.tiltY ?? 0,
+            brush.pressureGamma
           ) * taper;
         const r = Math.max(0.35, w * 0.5);
         ctx.moveTo(x + r, y);
         ctx.arc(x, y, r, 0, Math.PI * 2);
+
+        if (activeTool === 'fudepen' && taper < 0.45 && r > 0.7) {
+          const offset = r * 0.85;
+          const br = Math.max(0.3, r * 0.28);
+          dryBristles.push({
+            x: x + Math.cos(segAngle) * offset,
+            y: y + Math.sin(segAngle) * offset,
+            r: br,
+          });
+        }
       }
     }
     ctx.fill();
+
+    if (dryBristles.length > 0) {
+      ctx.globalAlpha = brush.opacity * 0.48;
+      ctx.beginPath();
+      for (const c of dryBristles) {
+        ctx.moveTo(c.x + c.r, c.y);
+        ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2);
+      }
+      ctx.fill();
+    }
     ctx.restore();
   };
 
@@ -932,6 +1536,12 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       if (!pCtx) return;
       pCtx.clearRect(0, 0, width, height);
       renderTaperedStroke(pCtx, strokeStateRef.current.strokePoints, activeTool, false, true);
+      if (maskAlphaCanvasRef.current) {
+        pCtx.save();
+        pCtx.globalCompositeOperation = 'destination-in';
+        pCtx.drawImage(maskAlphaCanvasRef.current, 0, 0);
+        pCtx.restore();
+      }
     });
   };
 
@@ -971,6 +1581,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     end: { x: number; y: number }
   ) => {
     ctx.save();
+    applyLassoClip(ctx);
     ctx.strokeStyle = color;
     ctx.fillStyle = color;
     ctx.lineWidth = Math.max(1, brush.size);
@@ -1127,10 +1738,33 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       return;
     }
 
+    if (tapTool === 'wand') {
+      const display = displayCanvasRef.current;
+      if (!display) return;
+      const dCtx = display.getContext('2d', { willReadFrequently: true });
+      if (!dCtx) return;
+      const imgData = dCtx.getImageData(0, 0, width, height);
+      const mask = computeMagicWandMask(
+        imgData.data,
+        width,
+        height,
+        pt.x,
+        pt.y,
+        brush.fillTolerance,
+        brush.fillExpand
+      );
+      onChangeSelectionMask(mask);
+      if (mask) onChangeLassoPolygon([]);
+      return;
+    }
+
     if (tapTool === 'curve' && curveStep) {
       const target = getActiveLayerContext();
       if (!target) return;
+      const preImg = selectionMask ? target.ctx.getImageData(0, 0, width, height) : null;
       target.ctx.save();
+      applyLassoClip(target.ctx);
+      if (target.layer.alphaLock) target.ctx.globalCompositeOperation = 'source-atop';
       target.ctx.strokeStyle = color;
       target.ctx.lineWidth = Math.max(1, brush.size);
       target.ctx.globalAlpha = brush.opacity;
@@ -1140,6 +1774,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       target.ctx.quadraticCurveTo(pt.x, pt.y, curveStep.end.x, curveStep.end.y);
       target.ctx.stroke();
       target.ctx.restore();
+      if (preImg) {
+        enforceSelectionMaskRect(target.ctx, preImg, 0, 0, width, height);
+      }
       setCurveStep(null);
       clearPreview();
       compositeLayers();
@@ -1173,29 +1810,73 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       );
 
       if (count > 0) {
-        const [fr, fg, fb, fa] = fillRgba;
-        for (let i = 0; i < copyBuf.length; i += 4) {
-          if (
-            copyBuf[i] === sentinel[0] &&
-            copyBuf[i + 1] === sentinel[1] &&
-            copyBuf[i + 2] === sentinel[2] &&
-            copyBuf[i + 3] === sentinel[3]
-          ) {
-            if (lassoPolygon.length > 2) {
+        const hasMask = Boolean(selectionMask && selectionMask.length === width * height);
+        const hasLasso = lassoPolygon.length > 2;
+
+        if (brush.fillMode === 'screentone') {
+          const toneCanvas = document.createElement('canvas');
+          toneCanvas.width = width;
+          toneCanvas.height = height;
+          const toneCtx = toneCanvas.getContext('2d')!;
+          toneCtx.fillStyle = createScreentonePattern(toneCtx);
+          toneCtx.fillRect(0, 0, width, height);
+          const toneData = toneCtx.getImageData(0, 0, width, height).data;
+          const outImg = toneCtx.createImageData(width, height);
+
+          for (let i = 0; i < copyBuf.length; i += 4) {
+            if (
+              copyBuf[i] === sentinel[0] &&
+              copyBuf[i + 1] === sentinel[1] &&
+              copyBuf[i + 2] === sentinel[2] &&
+              copyBuf[i + 3] === sentinel[3]
+            ) {
               const pIdx = i / 4;
-              const px = pIdx % width;
-              const py = Math.floor(pIdx / width);
-              if (!isPointInPolygon(px, py, lassoPolygon)) continue;
+              if (hasMask && selectionMask![pIdx] === 0) continue;
+              if (hasLasso) {
+                const px = pIdx % width;
+                const py = Math.floor(pIdx / width);
+                if (!isPointInPolygon(px, py, lassoPolygon)) continue;
+              }
+              outImg.data[i] = toneData[i];
+              outImg.data[i + 1] = toneData[i + 1];
+              outImg.data[i + 2] = toneData[i + 2];
+              outImg.data[i + 3] = toneData[i + 3];
             }
-            layerImg.data[i] = fr;
-            layerImg.data[i + 1] = fg;
-            layerImg.data[i + 2] = fb;
-            layerImg.data[i + 3] = fa;
           }
+          toneCtx.putImageData(outImg, 0, 0);
+          target.ctx.save();
+          target.ctx.globalAlpha = brush.opacity;
+          if (target.layer.alphaLock) target.ctx.globalCompositeOperation = 'source-atop';
+          target.ctx.drawImage(toneCanvas, 0, 0);
+          target.ctx.restore();
+          compositeLayers();
+          onCommitHistory('Relleno con trama');
+        } else {
+          const [fr, fg, fb, fa] = fillRgba;
+          for (let i = 0; i < copyBuf.length; i += 4) {
+            if (
+              copyBuf[i] === sentinel[0] &&
+              copyBuf[i + 1] === sentinel[1] &&
+              copyBuf[i + 2] === sentinel[2] &&
+              copyBuf[i + 3] === sentinel[3]
+            ) {
+              const pIdx = i / 4;
+              if (hasMask && selectionMask![pIdx] === 0) continue;
+              if (hasLasso) {
+                const px = pIdx % width;
+                const py = Math.floor(pIdx / width);
+                if (!isPointInPolygon(px, py, lassoPolygon)) continue;
+              }
+              layerImg.data[i] = fr;
+              layerImg.data[i + 1] = fg;
+              layerImg.data[i + 2] = fb;
+              layerImg.data[i + 3] = fa;
+            }
+          }
+          target.ctx.putImageData(layerImg, 0, 0);
+          compositeLayers();
+          onCommitHistory('Relleno');
         }
-        target.ctx.putImageData(layerImg, 0, 0);
-        compositeLayers();
-        onCommitHistory('Relleno');
       }
     }
   };
@@ -1228,7 +1909,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         e.clientY,
         zoom,
         pan,
-        performance.now()
+        performance.now(),
+        rotationDeg
       );
       if (touchRes.shouldRollbackStroke) {
         rollbackInProgressStroke();
@@ -1259,6 +1941,15 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
     if (e.button !== 0) return;
 
+    if (tool === 'transform') {
+      if (!floatingTransformRef.current) {
+        startTransform();
+      } else {
+        handleTransformHandleDown('move', e);
+      }
+      return;
+    }
+
     const pt = mapPointer(e.clientX, e.clientY, e.pressure, e.pointerType, e.tiltX, e.tiltY);
 
     if (selectedSpeechId) {
@@ -1270,6 +1961,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       tool === 'onomatopoeia' ||
       tool === 'eyedropper' ||
       tool === 'fill' ||
+      tool === 'wand' ||
       (tool === 'curve' && Boolean(curveStep));
 
     if (isInstantTapTool) {
@@ -1317,6 +2009,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
     const isFreehand = [
       'pencil',
+      'bluepencil',
+      'mechpencil',
       'brush',
       'watercolor',
       'marker',
@@ -1326,17 +2020,47 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       'gpen',
       'marupen',
       'kabura',
+      'schoolpen',
+      'fudepen',
+      'millipen',
+      'whiteink',
+      'smudge',
       'screentone',
     ].includes(tool);
 
     const useTaper = brush.taperEnabled && TAPERABLE_TOOLS.includes(tool);
+
+    if (selectionMask && selectionMask.length === width * height) {
+      maskPreStrokeRef.current = {
+        layerId: target.layer.id,
+        imageData: target.ctx.getImageData(0, 0, width, height),
+      };
+    } else {
+      maskPreStrokeRef.current = null;
+    }
+
+    if (tool === 'smudge') {
+      const r =
+        computeStrokeWidth(
+          'smudge',
+          brush.size,
+          pt.pressure,
+          brush.pressureEnabled,
+          0,
+          0,
+          brush.pressureGamma
+        ) / 2;
+      initSmudgeCarry(target.ctx, pt, r);
+    } else {
+      smudgeCarryRef.current = null;
+    }
 
     if (e.pointerType === 'touch') {
       preStrokeSnapshotRef.current = {
         layerId: target.layer.id,
         imageData:
           isFreehand && !useTaper
-            ? target.ctx.getImageData(0, 0, width, height)
+            ? maskPreStrokeRef.current?.imageData ?? target.ctx.getImageData(0, 0, width, height)
             : null,
         prevLasso: lassoPolygon,
       };
@@ -1371,8 +2095,14 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         if (pCtx) {
           pCtx.clearRect(0, 0, width, height);
           renderTaperedStroke(pCtx, strokeStateRef.current.strokePoints, tool, false, true);
+          if (maskAlphaCanvasRef.current) {
+            pCtx.save();
+            pCtx.globalCompositeOperation = 'destination-in';
+            pCtx.drawImage(maskAlphaCanvasRef.current, 0, 0);
+            pCtx.restore();
+          }
         }
-      } else {
+      } else if (tool !== 'smudge') {
         drawSegment(target.ctx, pt, pt, tool, target.layer.alphaLock);
         compositeLayers();
       }
@@ -1388,6 +2118,16 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       return;
     }
 
+    if (nativeEv.pointerType !== 'touch' && viewportRef.current) {
+      const rect = viewportRef.current.getBoundingClientRect();
+      setHoverCursor({
+        x: nativeEv.clientX - rect.left,
+        y: nativeEv.clientY - rect.top,
+      });
+    } else if (nativeEv.pointerType === 'touch' && hoverCursor !== null) {
+      setHoverCursor(null);
+    }
+
     if (nativeEv.pointerType === 'touch') {
       const moveRes = handleTouchPointerMove(
         touchGestureRef.current,
@@ -1398,6 +2138,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       if (moveRes.handledPinch) {
         if (moveRes.nextZoom !== undefined) onChangeZoom(moveRes.nextZoom);
         if (moveRes.nextPan !== undefined) onChangePan(moveRes.nextPan);
+        if (moveRes.nextRotation !== undefined) onChangeRotation(moveRes.nextRotation);
         return;
       }
       if (!moveRes.allowDraw) {
@@ -1503,6 +2244,12 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         pCtx.clearRect(0, 0, width, height);
         const targetTool = tool === 'curve' ? 'line' : tool;
         drawShapeToCtx(pCtx, targetTool, strokeStateRef.current.startPoint, ptRaw);
+        if (maskAlphaCanvasRef.current) {
+          pCtx.save();
+          pCtx.globalCompositeOperation = 'destination-in';
+          pCtx.drawImage(maskAlphaCanvasRef.current, 0, 0);
+          pCtx.restore();
+        }
       }
       return;
     }
@@ -1545,7 +2292,14 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       let effectivePt = roped;
       if (
         (sample.pointerType || nativeEv.pointerType) === 'mouse' &&
-        (tool === 'gpen' || tool === 'marupen' || tool === 'pencil')
+        (tool === 'gpen' ||
+          tool === 'marupen' ||
+          tool === 'schoolpen' ||
+          tool === 'fudepen' ||
+          tool === 'whiteink' ||
+          tool === 'pencil' ||
+          tool === 'bluepencil' ||
+          tool === 'mechpencil')
       ) {
         const now = performance.now();
         const dt = Math.max(1, now - strokeStateRef.current.lastTimestamp);
@@ -1711,6 +2465,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
     const isFreehand = [
       'pencil',
+      'bluepencil',
+      'mechpencil',
       'brush',
       'watercolor',
       'marker',
@@ -1720,6 +2476,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       'gpen',
       'marupen',
       'kabura',
+      'schoolpen',
+      'fudepen',
+      'millipen',
+      'whiteink',
+      'smudge',
       'screentone',
     ].includes(tool);
 
@@ -1728,6 +2489,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       const target = getActiveLayerContext();
       if (target) {
         drawShapeToCtx(target.ctx, tool, startPt, pt);
+        if (maskPreStrokeRef.current && maskPreStrokeRef.current.layerId === target.layer.id) {
+          enforceSelectionMaskRect(target.ctx, maskPreStrokeRef.current.imageData, 0, 0, width, height);
+        }
         compositeLayers();
       }
     } else if (brush.taperEnabled && TAPERABLE_TOOLS.includes(tool)) {
@@ -1745,6 +2509,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         }
         const finalPts = capturedPoints.length > 0 ? capturedPoints : [tailEnd];
         renderTaperedStroke(target.ctx, finalPts, tool, target.layer.alphaLock);
+        if (maskPreStrokeRef.current && maskPreStrokeRef.current.layerId === target.layer.id) {
+          enforceSelectionMaskRect(target.ctx, maskPreStrokeRef.current.imageData, 0, 0, width, height);
+        }
         compositeLayers();
       }
     } else if (isFreehand && lastPt) {
@@ -1755,13 +2522,21 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         const tailEnd = smoothPoint(lastPt, roped, Math.min(brush.smoothing, 0.25));
         if (Math.hypot(tailEnd.x - lastPt.x, tailEnd.y - lastPt.y) >= 0.5) {
           drawSegment(target.ctx, lastPt, tailEnd, tool, target.layer.alphaLock);
-          compositeLayers();
         }
+        if (maskPreStrokeRef.current && maskPreStrokeRef.current.layerId === target.layer.id) {
+          enforceSelectionMaskRect(target.ctx, maskPreStrokeRef.current.imageData, 0, 0, width, height);
+        }
+        compositeLayers();
       }
     }
 
+    maskPreStrokeRef.current = null;
+    smudgeCarryRef.current = null;
+
     const toolLabels: Partial<Record<ToolId, string>> = {
       pencil: 'Trazo con lápiz',
+      bluepencil: 'Boceto Lápiz Azul',
+      mechpencil: 'Trazo Portaminas 0.5mm',
       brush: 'Trazo con pincel',
       watercolor: 'Acuarela',
       marker: 'Marcador',
@@ -1771,6 +2546,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       gpen: 'Plumilla G-Pen',
       marupen: 'Plumilla Maru-Pen',
       kabura: 'Plumilla Kabura',
+      schoolpen: 'Plumilla School-Pen',
+      fudepen: 'Trazo Fude Pen',
+      millipen: 'Estilógrafo Millipen',
+      whiteink: 'Tinta Blanca',
+      smudge: 'Difuminado',
       screentone: 'Trama manga',
       line: 'Línea',
       rect: 'Rectángulo',
@@ -1811,6 +2591,52 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       ? 'url(#manga-bw-threshold)'
       : undefined;
 
+  const bwOffset = (0.5 - bwThreshold / 255).toFixed(4);
+  const bwMatrixValues = `0.299 0.587 0.114 0 ${bwOffset}  0.299 0.587 0.114 0 ${bwOffset}  0.299 0.587 0.114 0 ${bwOffset}  0 0 0 1 0`;
+
+  const BRUSH_CURSOR_TOOLS: ToolId[] = [
+    'pencil',
+    'bluepencil',
+    'mechpencil',
+    'brush',
+    'watercolor',
+    'marker',
+    'airbrush',
+    'calligraphy',
+    'eraser',
+    'gpen',
+    'marupen',
+    'kabura',
+    'schoolpen',
+    'fudepen',
+    'millipen',
+    'whiteink',
+    'smudge',
+    'screentone',
+  ];
+
+  const showBrushRing =
+    hoverCursor !== null &&
+    !spacePanning &&
+    BRUSH_CURSOR_TOOLS.includes(tool);
+
+  const ringDiameterPx = showBrushRing
+    ? Math.max(
+        4,
+        (tool === 'screentone'
+          ? Math.max(8, brush.size * 1.8)
+          : computeStrokeWidth(
+              tool,
+              brush.size,
+              0.65,
+              brush.pressureEnabled,
+              0,
+              0,
+              brush.pressureGamma
+            )) * zoom
+      )
+    : 0;
+
   return (
     <div
       ref={viewportRef}
@@ -1819,6 +2645,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
+      onPointerLeave={() => setHoverCursor(null)}
       className={`relative flex-1 h-full overflow-hidden touch-none select-none flex items-center justify-center bg-neutral-200/75 dark:bg-neutral-900 ${
         spacePanning || tool === 'pan' ? 'cursor-grab active:cursor-grabbing' : 'cursor-crosshair'
       }`}
@@ -1826,10 +2653,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       <svg width="0" height="0" className="absolute pointer-events-none" aria-hidden="true">
         <defs>
           <filter id="manga-bw-threshold">
-            <feColorMatrix
-              type="matrix"
-              values="0.3333 0.3333 0.3333 0 0  0.3333 0.3333 0.3333 0 0  0.3333 0.3333 0.3333 0 0  0 0 0 1 0"
-            />
+            <feColorMatrix type="matrix" values={bwMatrixValues} />
             <feComponentTransfer>
               <feFuncR type="discrete" tableValues="0 1" />
               <feFuncG type="discrete" tableValues="0 1" />
@@ -1855,13 +2679,28 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           data-testid="main-canvas"
           width={width}
           height={height}
-          style={{ filter: filterStyle }}
+          style={{
+            filter: filterStyle,
+            imageRendering: zoom >= 4 ? 'pixelated' : 'auto',
+          }}
           className="block w-full h-full touch-none pointer-events-none"
         />
         <canvas
           ref={previewCanvasRef}
           width={width}
           height={height}
+          style={{
+            imageRendering: zoom >= 4 ? 'pixelated' : 'auto',
+          }}
+          className="absolute inset-0 w-full h-full touch-none pointer-events-none"
+        />
+        <canvas
+          ref={selectionOverlayRef}
+          width={width}
+          height={height}
+          style={{
+            imageRendering: zoom >= 4 ? 'pixelated' : 'auto',
+          }}
           className="absolute inset-0 w-full h-full touch-none pointer-events-none"
         />
 
@@ -1886,9 +2725,28 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           onUpdateSpeech={onUpdateSpeech}
           lassoPolygon={lassoPolygon}
           zoom={zoom}
+          rotationDeg={rotationDeg}
+          flippedH={flippedH}
           isDrawing={isDrawing}
+          transformBox={transformBox}
+          onTransformHandleDown={handleTransformHandleDown}
         />
       </div>
+
+      {/* Live Scaled Brush Size Ring */}
+      {showBrushRing && hoverCursor && (
+        <div
+          aria-hidden="true"
+          style={{
+            left: hoverCursor.x,
+            top: hoverCursor.y,
+            width: ringDiameterPx,
+            height: ringDiameterPx,
+            transform: 'translate(-50%, -50%)',
+          }}
+          className="absolute pointer-events-none rounded-full border border-neutral-900/75 dark:border-white/80 shadow-[0_0_0_1px_rgba(255,255,255,0.6)] z-20"
+        />
+      )}
 
       {curveStep && (
         <div className="absolute top-3 left-1/2 -translate-x-1/2 bg-neutral-900 text-white text-xs font-medium px-3 py-1.5 rounded-lg shadow-md pointer-events-none">

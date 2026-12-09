@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeMagicWandMask,
   computeStrokeOpacity,
   computeStrokeWidth,
   computeSymmetryPoints,
@@ -77,6 +78,20 @@ test('computeStrokeWidth handles G-Pen dynamic range and calligraphy tilt', () =
   assert.equal(computeTaperMultiplier(150, 300, 30, 80), 1);
   assert.ok(computeTaperMultiplier(300, 300, 30, 80) < 0.2);
   assert.equal(computeTaperMultiplier(0, 300, 0, 0), 1);
+
+  // Mangaka professional pens & pencils
+  const fudeLow = computeStrokeWidth('fudepen', 10, 0.15, true);
+  const fudeHigh = computeStrokeWidth('fudepen', 10, 1.0, true);
+  assert.ok(fudeHigh / fudeLow > 10);
+
+  const milliLow = computeStrokeWidth('millipen', 10, 0.1, true);
+  const milliHigh = computeStrokeWidth('millipen', 10, 1.0, true);
+  assert.equal(milliLow, milliHigh);
+
+  assert.ok(computeStrokeWidth('schoolpen', 10, 0.8, true) > computeStrokeWidth('marupen', 10, 0.8, true));
+  assert.ok(computeStrokeWidth('mechpencil', 10, 0.8, true) < computeStrokeWidth('pencil', 10, 0.8, true));
+  assert.ok(computeStrokeOpacity('bluepencil', 1.0, 0.5, true) < computeStrokeOpacity('mechpencil', 1.0, 0.5, true));
+  assert.equal(computeStrokeOpacity('whiteink', 0.9, 0.4, true), 0.9);
 });
 
 test('computeSymmetryPoints generates mirrored and radial mandala coordinates', () => {
@@ -178,3 +193,45 @@ test('floodFillPixels fills contiguous region and supports 1px anti-halo expansi
   const expandedCount = floodFillPixels(bufExp, w, h, 2, 2, [0, 0, 255, 255], 10, 1);
   assert.ok(expandedCount > 9);
 });
+
+test('computeStrokeWidth respects pressureGamma curve and smudge width', () => {
+  const soft = computeStrokeWidth('gpen', 10, 0.5, true, 0, 0, 0.5);
+  const linear = computeStrokeWidth('gpen', 10, 0.5, true, 0, 0, 1.0);
+  const hard = computeStrokeWidth('gpen', 10, 0.5, true, 0, 0, 2.0);
+  assert.ok(soft > linear && linear > hard);
+
+  const smudgeW = computeStrokeWidth('smudge', 10, 0.5, false);
+  assert.ok(smudgeW > 10);
+});
+
+test('computeMagicWandMask selects contiguous matching area and respects dilation', () => {
+  const w = 5;
+  const h = 5;
+  const buf = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 4;
+      const isBorder = x === 0 || x === 4 || y === 0 || y === 4;
+      const c = isBorder ? 0 : 255;
+      buf[idx] = c;
+      buf[idx + 1] = c;
+      buf[idx + 2] = c;
+      buf[idx + 3] = 255;
+    }
+  }
+
+  const mask = computeMagicWandMask(buf, w, h, 2, 2, 10, 0);
+  assert.ok(mask !== null);
+  let count = 0;
+  for (let i = 0; i < mask.length; i++) count += mask[i];
+  assert.equal(count, 9);
+  assert.equal(mask[0], 0);
+  assert.equal(mask[2 * w + 2], 1);
+
+  const expandedMask = computeMagicWandMask(buf, w, h, 2, 2, 10, 1);
+  assert.ok(expandedMask !== null);
+  let expandedCount = 0;
+  for (let i = 0; i < expandedMask.length; i++) expandedCount += expandedMask[i];
+  assert.ok(expandedCount > 9);
+});
+

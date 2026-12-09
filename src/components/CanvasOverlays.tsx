@@ -7,7 +7,16 @@ import type {
   ProportionGuideType,
   SpeechItem,
   TracingConfig,
+  TransformBoxInfo,
 } from '../types/studio';
+
+export type TransformHandleMode =
+  | 'move'
+  | 'scale-nw'
+  | 'scale-ne'
+  | 'scale-sw'
+  | 'scale-se'
+  | 'rotate';
 
 interface CanvasOverlaysProps {
   width: number;
@@ -30,7 +39,11 @@ interface CanvasOverlaysProps {
   onUpdateSpeech: (id: string, patch: Partial<SpeechItem>) => void;
   lassoPolygon: Array<{ x: number; y: number }>;
   zoom: number;
+  rotationDeg: number;
+  flippedH: boolean;
   isDrawing: boolean;
+  transformBox?: TransformBoxInfo | null;
+  onTransformHandleDown?: (mode: TransformHandleMode, e: React.PointerEvent) => void;
 }
 
 const MANNEQUIN_BONES: Array<[keyof MannequinJoints, keyof MannequinJoints]> = [
@@ -73,32 +86,47 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
   onUpdateSpeech,
   lassoPolygon,
   zoom,
+  rotationDeg,
+  flippedH,
   isDrawing,
+  transformBox,
+  onTransformHandleDown,
 }) => {
   const startDrag = (
     e: React.PointerEvent,
-    onMoveDelta: (dxCanvas: number, dyCanvas: number) => void
+    onMoveTotalDelta: (totalDxCanvas: number, totalDyCanvas: number) => void
   ) => {
     e.stopPropagation();
     e.preventDefault();
     const target = e.currentTarget as Element;
-    target.setPointerCapture?.(e.pointerId);
-    let lastX = e.clientX;
-    let lastY = e.clientY;
+    try {
+      target.setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore synthetic capture error
+    }
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const rad = (-rotationDeg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
 
     const handleMove = (ev: PointerEvent) => {
-      const dx = (ev.clientX - lastX) / zoom;
-      const dy = (ev.clientY - lastY) / zoom;
-      lastX = ev.clientX;
-      lastY = ev.clientY;
-      onMoveDelta(dx, dy);
+      const sx = (ev.clientX - startX) / zoom;
+      const sy = (ev.clientY - startY) / zoom;
+      const rx = sx * cos - sy * sin;
+      const ry = sx * sin + sy * cos;
+      const dx = flippedH ? -rx : rx;
+      const dy = ry;
+      onMoveTotalDelta(dx, dy);
     };
     const handleUp = () => {
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
     };
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
   };
 
   const renderPerspectiveRays = (vp: { x: number; y: number }, color: string) => {
@@ -278,14 +306,16 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
                   fill="#2563EB"
                   stroke="#FFFFFF"
                   strokeWidth={2 / zoom}
-                  onPointerDown={(e) =>
+                  onPointerDown={(e) => {
+                    const initVp = { ...perspective.vp1 };
+                    const baseP = perspective;
                     startDrag(e, (dx, dy) =>
                       onUpdatePerspective({
-                        ...perspective,
-                        vp1: { x: perspective.vp1.x + dx, y: perspective.vp1.y + dy },
+                        ...baseP,
+                        vp1: { x: initVp.x + dx, y: initVp.y + dy },
                       })
-                    )
-                  }
+                    );
+                  }}
                 />
                 {(guideType === 'perspective2' || guideType === 'perspective3') && (
                   <circle
@@ -295,14 +325,16 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
                     fill="#DC2626"
                     stroke="#FFFFFF"
                     strokeWidth={2 / zoom}
-                    onPointerDown={(e) =>
+                    onPointerDown={(e) => {
+                      const initVp = { ...perspective.vp2 };
+                      const baseP = perspective;
                       startDrag(e, (dx, dy) =>
                         onUpdatePerspective({
-                          ...perspective,
-                          vp2: { x: perspective.vp2.x + dx, y: perspective.vp2.y + dy },
+                          ...baseP,
+                          vp2: { x: initVp.x + dx, y: initVp.y + dy },
                         })
-                      )
-                    }
+                      );
+                    }}
                   />
                 )}
                 {guideType === 'perspective3' && (
@@ -313,14 +345,16 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
                     fill="#059669"
                     stroke="#FFFFFF"
                     strokeWidth={2 / zoom}
-                    onPointerDown={(e) =>
+                    onPointerDown={(e) => {
+                      const initVp = { ...perspective.vp3 };
+                      const baseP = perspective;
                       startDrag(e, (dx, dy) =>
                         onUpdatePerspective({
-                          ...perspective,
-                          vp3: { x: perspective.vp3.x + dx, y: perspective.vp3.y + dy },
+                          ...baseP,
+                          vp3: { x: initVp.x + dx, y: initVp.y + dy },
                         })
-                      )
-                    }
+                      );
+                    }}
                   />
                 )}
               </g>
@@ -537,17 +571,19 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
                     stroke="#4F46E5"
                     strokeWidth={2.5 / zoom}
                     className="pointer-events-auto cursor-grab active:cursor-grabbing"
-                    onPointerDown={(e) =>
+                    onPointerDown={(e) => {
+                      const initJoint = { ...pt };
+                      const baseMannequin = mannequin;
                       startDrag(e, (dx, dy) =>
                         onUpdateMannequin({
-                          ...mannequin,
+                          ...baseMannequin,
                           [jointKey]: {
-                            x: mannequin[jointKey].x + dx,
-                            y: mannequin[jointKey].y + dy,
+                            x: initJoint.x + dx,
+                            y: initJoint.y + dy,
                           },
                         })
-                      )
-                    }
+                      );
+                    }}
                   />
                 );
               })}
@@ -586,14 +622,16 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
                   stroke="#FFFFFF"
                   strokeWidth={2 / zoom}
                   className="pointer-events-auto cursor-move"
-                  onPointerDown={(e) =>
+                  onPointerDown={(e) => {
+                    const initTailX = item.tailX ?? 20;
+                    const initTailY = item.tailY ?? item.height / 2 + 34;
                     startDrag(e, (dx, dy) =>
                       onUpdateSpeech(item.id, {
-                        tailX: (item.tailX ?? 20) + dx,
-                        tailY: (item.tailY ?? item.height / 2 + 34) + dy,
+                        tailX: initTailX + dx,
+                        tailY: initTailY + dy,
                       })
-                    )
-                  }
+                    );
+                  }}
                 />
               )}
             </g>
@@ -612,6 +650,79 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
         )}
       </svg>
 
+      {/* Floating Transform Bounding Box */}
+      {transformBox && (
+        <div
+          style={{
+            left: transformBox.cx,
+            top: transformBox.cy,
+            width: Math.max(16, transformBox.width * transformBox.scaleX),
+            height: Math.max(16, transformBox.height * transformBox.scaleY),
+            transform: `translate(-50%, -50%) rotate(${transformBox.angleDeg}deg)`,
+          }}
+          className="absolute pointer-events-auto cursor-move border-2 border-dashed border-blue-600 bg-blue-500/5"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            onTransformHandleDown?.('move', e);
+          }}
+        >
+          {/* Rotation Handle */}
+          <div
+            style={{
+              left: '50%',
+              top: -26 / zoom,
+              width: 14 / zoom,
+              height: 14 / zoom,
+              borderWidth: 2 / zoom,
+              transform: 'translate(-50%, -50%)',
+            }}
+            title="Rotar selección"
+            className="absolute rounded-full bg-emerald-500 border-white shadow cursor-grab active:cursor-grabbing"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              onTransformHandleDown?.('rotate', e);
+            }}
+          />
+          <div
+            style={{
+              left: '50%',
+              top: -19 / zoom,
+              width: 1.5 / zoom,
+              height: 19 / zoom,
+              transform: 'translateX(-50%)',
+            }}
+            className="absolute bg-blue-600 pointer-events-none"
+          />
+
+          {/* Four Corner Scale Handles */}
+          {(
+            [
+              { mode: 'scale-nw', pos: { left: 0, top: 0 }, cursor: 'nwse-resize' },
+              { mode: 'scale-ne', pos: { left: '100%', top: 0 }, cursor: 'nesw-resize' },
+              { mode: 'scale-sw', pos: { left: 0, top: '100%' }, cursor: 'nesw-resize' },
+              { mode: 'scale-se', pos: { left: '100%', top: '100%' }, cursor: 'nwse-resize' },
+            ] as Array<{ mode: TransformHandleMode; pos: React.CSSProperties; cursor: string }>
+          ).map((h) => (
+            <div
+              key={h.mode}
+              style={{
+                ...h.pos,
+                width: 12 / zoom,
+                height: 12 / zoom,
+                borderWidth: 2 / zoom,
+                transform: 'translate(-50%, -50%)',
+                cursor: h.cursor,
+              }}
+              className="absolute rounded-sm bg-white border-blue-600 shadow"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onTransformHandleDown?.(h.mode, e);
+              }}
+            />
+          ))}
+        </div>
+      )}
+
       {/* Editable Manga Speech Bubbles & Onomatopoeias */}
       {speechItems.map((item) => {
         const isSelected = item.id === selectedSpeechId;
@@ -627,13 +738,16 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
               top: item.y,
               width: item.width,
               minHeight: item.height,
+              height: item.height,
               transform: `translate(-50%, -50%) rotate(${item.rotation}deg)`,
             }}
             className={`absolute ${isDrawing ? 'pointer-events-none' : 'pointer-events-auto'} group`}
             onPointerDown={(e) => {
               onSelectSpeech(item.id);
+              const initX = item.x;
+              const initY = item.y;
               startDrag(e, (dx, dy) =>
-                onUpdateSpeech(item.id, { x: item.x + dx, y: item.y + dy })
+                onUpdateSpeech(item.id, { x: initX + dx, y: initY + dy })
               );
             }}
           >
@@ -654,11 +768,20 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
                   fontSize: item.fontSize,
                 }}
               >
-                <span className="break-words w-full">{item.text}</span>
+                <span
+                  className="break-words w-full whitespace-pre-wrap"
+                  style={
+                    item.vertical
+                      ? { writingMode: 'vertical-rl', textOrientation: 'upright', margin: '0 auto' }
+                      : undefined
+                  }
+                >
+                  {item.text}
+                </span>
               </div>
             ) : (
               <div
-                className={`w-full h-full flex items-center justify-center text-center font-display font-extrabold tracking-tight cursor-move select-none ${
+                className={`w-full h-full flex items-center justify-center text-center font-display font-extrabold tracking-tight cursor-move select-none whitespace-pre-wrap ${
                   isSelected ? 'ring-2 ring-blue-500 rounded-md' : ''
                 }`}
                 style={{
@@ -666,10 +789,43 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
                   fontSize: item.fontSize,
                   WebkitTextStroke: '1.5px #FFFFFF',
                   textShadow: '2px 2px 0px rgba(0,0,0,0.85)',
+                  ...(item.vertical
+                    ? { writingMode: 'vertical-rl', textOrientation: 'upright' }
+                    : undefined),
                 }}
               >
                 {item.text}
               </div>
+            )}
+
+            {/* Corner Resize Handle */}
+            {isSelected && !isDrawing && (
+              <div
+                title="Redimensionar globo"
+                style={{
+                  width: 13 / zoom,
+                  height: 13 / zoom,
+                  borderWidth: 2 / zoom,
+                  right: -6 / zoom,
+                  bottom: -6 / zoom,
+                }}
+                className="absolute rounded-sm bg-blue-600 border-white shadow cursor-nwse-resize pointer-events-auto"
+                onPointerDown={(e) => {
+                  const initW = item.width;
+                  const initH = item.height;
+                  const rad = (-item.rotation * Math.PI) / 180;
+                  const c = Math.cos(rad);
+                  const s = Math.sin(rad);
+                  startDrag(e, (dx, dy) => {
+                    const localDx = dx * c - dy * s;
+                    const localDy = dx * s + dy * c;
+                    onUpdateSpeech(item.id, {
+                      width: Math.max(80, Math.min(640, Math.round(initW + localDx * 2))),
+                      height: Math.max(44, Math.min(480, Math.round(initH + localDy * 2))),
+                    });
+                  });
+                }}
+              />
             )}
           </div>
         );
@@ -677,3 +833,4 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
     </div>
   );
 };
+

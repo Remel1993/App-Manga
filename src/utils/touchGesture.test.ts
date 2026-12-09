@@ -82,3 +82,44 @@ test('pointercancel aborts stroke without committing', () => {
   assert.equal(c1.allowCommitStrokeOrTap, false);
   assert.equal(c1.allPointersUp, true);
 });
+
+test('two-finger pinch supports extreme zoom up to 3200% and down to 10%', () => {
+  const state = createTouchGestureState();
+  handleTouchPointerDown(state, 1, 100, 100, 8, { x: 0, y: 0 }, 4000);
+  handleTouchPointerDown(state, 2, 150, 100, 8, { x: 0, y: 0 }, 4010);
+
+  // Spread fingers 5x -> 8 * 5 = 40, clamped to 32 (3200%)
+  const zoomIn = handleTouchPointerMove(state, 2, 350, 100);
+  assert.equal(zoomIn.handledPinch, true);
+  assert.equal(zoomIn.nextZoom, 32);
+
+  // Pinch very close -> clamped to 0.1 (10%)
+  const stateMin = createTouchGestureState();
+  handleTouchPointerDown(stateMin, 1, 100, 100, 0.2, { x: 0, y: 0 }, 5000);
+  handleTouchPointerDown(stateMin, 2, 300, 100, 0.2, { x: 0, y: 0 }, 5010);
+  const zoomOut = handleTouchPointerMove(stateMin, 2, 110, 100);
+  assert.equal(zoomOut.handledPinch, true);
+  assert.equal(zoomOut.nextZoom, 0.1);
+});
+
+test('two-finger twist keeps rotation locked below 10 deg deadzone and rotates past it', () => {
+  const state = createTouchGestureState();
+  handleTouchPointerDown(state, 1, 100, 200, 1, { x: 0, y: 0 }, 6000, 0);
+  handleTouchPointerDown(state, 2, 200, 200, 1, { x: 0, y: 0 }, 6010, 0);
+
+  // Tiny ~5 deg twist -> should stay locked at undefined (within deadzone)
+  const smallTwist = handleTouchPointerMove(state, 2, 200, 209);
+  assert.equal(smallTwist.handledPinch, true);
+  assert.equal(smallTwist.nextRotation, undefined);
+
+  // Significant ~14 deg twist -> unlocks rotation cleanly from current position (0 deg)
+  const unlockTwist = handleTouchPointerMove(state, 2, 200, 225);
+  assert.equal(unlockTwist.handledPinch, true);
+  assert.equal(unlockTwist.nextRotation, 0);
+
+  // Subsequent twist -> rotates smoothly past 20 deg
+  const bigTwist = handleTouchPointerMove(state, 2, 170, 270);
+  assert.equal(bigTwist.handledPinch, true);
+  assert.ok(typeof bigTwist.nextRotation === 'number' && Math.abs(bigTwist.nextRotation) > 20);
+});
+

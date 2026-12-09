@@ -21,6 +21,15 @@ export type ToolId =
   | 'gpen'
   | 'marupen'
   | 'kabura'
+  | 'bluepencil'
+  | 'mechpencil'
+  | 'schoolpen'
+  | 'fudepen'
+  | 'millipen'
+  | 'whiteink'
+  | 'smudge'
+  | 'wand'
+  | 'transform'
   | 'screentone'
   | 'focusLines'
   | 'speedLines'
@@ -123,6 +132,7 @@ export interface SpeechItem {
   rotation: number;
   tailX?: number; // relative to item center
   tailY?: number;
+  vertical?: boolean;
 }
 
 export interface MannequinJoints {
@@ -170,6 +180,7 @@ export interface BrushSettings {
   smoothing: number; // 0 to 1
   stabilizerRope: number; // 0 to 30 px
   pressureEnabled: boolean;
+  pressureGamma: number; // 0.45 (soft) to 2.0 (firm), default 1.0
   taperEnabled: boolean; // colitas (entrada y salida)
   taperStart: number; // 0 to 100
   taperEnd: number; // 0 to 100
@@ -177,6 +188,7 @@ export interface BrushSettings {
   shapeFillMode: ShapeFillMode;
   polygonSides: number;
   polygonStar: boolean;
+  fillMode: 'solid' | 'screentone';
   fillTolerance: number;
   fillExpand: number; // 0 to 3 px anti-halo expansion
   screentoneKind: ScreentoneKind;
@@ -219,4 +231,20 @@ export interface DailyChallengeProgress {
 export interface CanvasDimensions {
   width: number;
   height: number;
+}
+
+export interface TransformBoxInfo {
+  cx: number;
+  cy: number;
+  width: number;
+  height: number;
+  scaleX: number;
+  scaleY: number;
+  angleDeg: number;
+}
+
+export interface TransformControlInfo {
+  active: boolean;
+  scalePct: number;
+  angleDeg: number;
 }

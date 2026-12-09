@@ -1,5 +1,5 @@
-import React from 'react';
-import { ArrowDown, ArrowUp, BookOpen, Copy, Eraser, Plus, Trash2 } from 'lucide-react';
+import React, { useState } from 'react';
+import { ArrowDown, ArrowUp, BookOpen, Check, Copy, Edit2, Eraser, Plus, Trash2 } from 'lucide-react';
 import type { MangaPageData } from '../types/studio';
 
 interface PagesPanelProps {
@@ -11,6 +11,7 @@ interface PagesPanelProps {
   onDeletePage: (id: string) => void;
   onClearPage: (id: string) => void;
   onMovePage: (id: string, dir: 'up' | 'down') => void;
+  onRenamePage: (id: string, name: string) => void;
 }
 
 export const PagesPanel: React.FC<PagesPanelProps> = ({
@@ -22,7 +23,16 @@ export const PagesPanel: React.FC<PagesPanelProps> = ({
   onDeletePage,
   onClearPage,
   onMovePage,
+  onRenamePage,
 }) => {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftName, setDraftName] = useState('');
+
+  const commitRename = (id: string) => {
+    const trimmed = draftName.trim();
+    if (trimmed) onRenamePage(id, trimmed);
+    setEditingId(null);
+  };
   return (
     <div className="flex flex-col h-full text-xs">
       <div className="flex items-center justify-between gap-2 pb-3 border-b border-neutral-200 dark:border-neutral-800">
@@ -69,18 +79,62 @@ export const PagesPanel: React.FC<PagesPanelProps> = ({
                   : 'border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 hover:bg-neutral-50 dark:hover:bg-neutral-800/60'
               }`}
             >
-              <button
-                type="button"
-                onClick={() => onSelectPage(page.id)}
-                className="w-full text-left"
-              >
-                <div className="font-semibold text-neutral-900 dark:text-neutral-100 break-words leading-snug">
-                  {index + 1}. {page.name}
-                </div>
-                <div className="text-[11px] text-neutral-500 dark:text-neutral-400 font-mono">
-                  {page.layers.length} capas · {page.speechItems.length} globos
-                </div>
-              </button>
+              <div className="flex items-start justify-between gap-1.5">
+                {editingId === page.id ? (
+                  <div className="flex-1 flex items-center gap-1 min-w-0">
+                    <input
+                      type="text"
+                      value={draftName}
+                      autoFocus
+                      onChange={(e) => setDraftName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') commitRename(page.id);
+                        if (e.key === 'Escape') setEditingId(null);
+                      }}
+                      onBlur={() => commitRename(page.id)}
+                      className="flex-1 min-w-0 h-7 px-1.5 rounded border border-blue-500 bg-white dark:bg-neutral-950 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => commitRename(page.id)}
+                      aria-label="Guardar nombre de página"
+                      className="w-6 h-6 rounded bg-blue-600 text-white flex items-center justify-center shrink-0"
+                    >
+                      <Check className="w-3 h-3" />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onSelectPage(page.id)}
+                    onDoubleClick={() => {
+                      setEditingId(page.id);
+                      setDraftName(page.name);
+                    }}
+                    className="flex-1 text-left min-w-0"
+                  >
+                    <div className="font-semibold text-neutral-900 dark:text-neutral-100 break-words leading-snug">
+                      {index + 1}. {page.name}
+                    </div>
+                    <div className="text-[11px] text-neutral-500 dark:text-neutral-400 font-mono">
+                      {page.layers.length} capas · {page.speechItems.length} globos
+                    </div>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingId(page.id);
+                    setDraftName(page.name);
+                  }}
+                  aria-label={`Renombrar ${page.name}`}
+                  title="Renombrar página"
+                  className="w-7 h-7 rounded flex items-center justify-center text-neutral-500 hover:bg-neutral-200/70 dark:hover:bg-neutral-700 shrink-0"
+                >
+                  <Edit2 className="w-3 h-3" />
+                </button>
+              </div>
 
               <div className="flex items-center justify-between gap-1 pt-1.5 border-t border-neutral-200/70 dark:border-neutral-800">
                 <div className="flex items-center gap-1">

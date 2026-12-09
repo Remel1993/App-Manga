@@ -1,10 +1,12 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Check,
   Contrast,
   Copy,
   CornerDownRight,
+  Edit2,
   Eraser,
   Eye,
   EyeOff,
@@ -45,6 +47,7 @@ interface LayersPanelProps {
   onInvertLayer: (id: string) => void;
   onClearLayer: (id: string) => void;
   onUpdateLayer: (id: string, patch: Partial<LayerMeta>) => void;
+  onRenameLayer: (id: string, name: string) => void;
 }
 
 export const LayersPanel: React.FC<LayersPanelProps> = ({
@@ -61,9 +64,18 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
   onInvertLayer,
   onClearLayer,
   onUpdateLayer,
+  onRenameLayer,
 }) => {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftName, setDraftName] = useState('');
   const activeLayer = layers.find((l) => l.id === activeLayerId) ?? layers[0];
   const displayLayers = [...layers].reverse();
+
+  const commitRename = (id: string) => {
+    const trimmed = draftName.trim();
+    if (trimmed) onRenameLayer(id, trimmed);
+    setEditingId(null);
+  };
 
   return (
     <div className="flex flex-col h-full">
@@ -197,20 +209,62 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                   {layer.visible ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4 opacity-50" />}
                 </button>
 
+                {editingId === layer.id ? (
+                  <div className="flex-1 flex items-center gap-1 min-w-0">
+                    <input
+                      type="text"
+                      value={draftName}
+                      autoFocus
+                      onChange={(e) => setDraftName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') commitRename(layer.id);
+                        if (e.key === 'Escape') setEditingId(null);
+                      }}
+                      onBlur={() => commitRename(layer.id)}
+                      className="flex-1 min-w-0 h-7 px-1.5 rounded border border-blue-500 bg-white dark:bg-neutral-950 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => commitRename(layer.id)}
+                      aria-label="Guardar nombre"
+                      className="w-6 h-6 rounded bg-blue-600 text-white flex items-center justify-center shrink-0"
+                    >
+                      <Check className="w-3 h-3" />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onSelectLayer(layer.id)}
+                    onDoubleClick={() => {
+                      setEditingId(layer.id);
+                      setDraftName(layer.name);
+                    }}
+                    className="flex-1 text-left min-w-0 py-1 px-1"
+                  >
+                    <div className="text-xs font-semibold text-neutral-900 dark:text-neutral-100 flex items-center gap-1">
+                      {layer.clipped && <CornerDownRight className="w-3 h-3 text-indigo-500 shrink-0" />}
+                      <span className="break-words leading-snug">{layer.name}</span>
+                    </div>
+                    <div className="text-[11px] text-neutral-500 dark:text-neutral-400 font-mono">
+                      {Math.round(layer.opacity * 100)}% ·{' '}
+                      {BLEND_MODES.find((b) => b.value === layer.blendMode)?.label ?? 'Normal'}
+                      {layer.alphaLock ? ' · Alfa' : ''}
+                    </div>
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => onSelectLayer(layer.id)}
-                  className="flex-1 text-left min-w-0 py-1 px-1"
+                  onClick={() => {
+                    setEditingId(layer.id);
+                    setDraftName(layer.name);
+                  }}
+                  aria-label={`Renombrar ${layer.name}`}
+                  title="Renombrar capa"
+                  className="w-7 h-7 rounded-md flex items-center justify-center text-neutral-500 dark:text-neutral-400 hover:bg-neutral-200/70 dark:hover:bg-neutral-700 shrink-0"
                 >
-                  <div className="text-xs font-semibold text-neutral-900 dark:text-neutral-100 flex items-center gap-1">
-                    {layer.clipped && <CornerDownRight className="w-3 h-3 text-indigo-500 shrink-0" />}
-                    <span className="break-words leading-snug">{layer.name}</span>
-                  </div>
-                  <div className="text-[11px] text-neutral-500 dark:text-neutral-400 font-mono">
-                    {Math.round(layer.opacity * 100)}% ·{' '}
-                    {BLEND_MODES.find((b) => b.value === layer.blendMode)?.label ?? 'Normal'}
-                    {layer.alphaLock ? ' · Alfa' : ''}
-                  </div>
+                  <Edit2 className="w-3 h-3" />
                 </button>
 
                 <button

@@ -90,9 +90,12 @@ export function computeStrokeWidth(
   pressure: number,
   pressureEnabled: boolean,
   tiltX = 0,
-  tiltY = 0
+  tiltY = 0,
+  pressureGamma = 1
 ): number {
-  const p = pressureEnabled ? Math.max(0.08, Math.min(1, pressure)) : 0.65;
+  const rawP = pressureEnabled ? Math.max(0.08, Math.min(1, pressure)) : 0.65;
+  const gamma = Math.max(0.4, Math.min(2.2, pressureGamma));
+  const p = pressureEnabled ? Math.pow(rawP, gamma) : rawP;
   const tiltMag = Math.min(1, Math.hypot(tiltX, tiltY) / 60);
 
   switch (tool) {
@@ -102,6 +105,18 @@ export function computeStrokeWidth(
       return Math.max(0.5, baseSize * 0.45 * (0.4 + p * 0.85));
     case 'kabura':
       return Math.max(1, baseSize * (0.75 + p * 0.35));
+    case 'schoolpen':
+      return Math.max(0.65, baseSize * 0.72 * (0.45 + Math.pow(p, 1.2) * 0.75));
+    case 'fudepen':
+      return Math.max(0.8, baseSize * Math.pow(p, 1.75) * 1.95);
+    case 'millipen':
+      return Math.max(0.8, baseSize * 0.68);
+    case 'whiteink':
+      return Math.max(0.8, baseSize * (0.45 + p * 0.85));
+    case 'bluepencil':
+      return Math.max(1, baseSize * (0.55 + p * 0.5) * (1 + tiltMag * 0.65));
+    case 'mechpencil':
+      return Math.max(0.65, baseSize * 0.42 * (0.65 + p * 0.55));
     case 'calligraphy':
       return Math.max(1.2, baseSize * (0.5 + p * 0.8) * (1 + tiltMag * 0.45));
     case 'watercolor':
@@ -112,6 +127,8 @@ export function computeStrokeWidth(
       return Math.max(4, baseSize * (0.8 + p * 0.9));
     case 'pencil':
       return Math.max(1, baseSize * (0.55 + p * 0.55) * (1 + tiltMag * 0.5));
+    case 'smudge':
+      return Math.max(4, baseSize * (0.65 + p * 0.65));
     case 'brush':
     case 'eraser':
       return Math.max(1, baseSize * (0.35 + p * 0.85));
@@ -133,6 +150,8 @@ export function computeStrokeOpacity(
   if (!pressureEnabled) return clampedBase;
   const p = Math.max(0.1, Math.min(1, pressure));
   if (tool === 'pencil') return clampedBase * (0.45 + p * 0.55);
+  if (tool === 'bluepencil') return clampedBase * (0.32 + p * 0.48);
+  if (tool === 'mechpencil') return clampedBase * (0.52 + p * 0.48);
   if (tool === 'watercolor') return clampedBase * (0.28 + p * 0.45);
   if (tool === 'marker') return clampedBase * 0.68;
   if (tool === 'airbrush') return clampedBase * (0.18 + p * 0.42);
@@ -490,4 +509,105 @@ export function extractDominantColors(data: Uint8ClampedArray, maxColors = 6): s
     .sort((a, b) => b.count - a.count)
     .slice(0, maxColors)
     .map((b) => rgbToHex(b.r / b.count, b.g / b.count, b.b / b.count));
+}
+
+/**
+ * Computes a binary Uint8Array selection mask (1 = selected) for a contiguous
+ * color-similar region starting at (startX, startY), with optional dilation.
+ */
+export function computeMagicWandMask(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  startX: number,
+  startY: number,
+  tolerance = 28,
+  expandPx = 0
+): Uint8Array | null {
+  const sx = Math.floor(startX);
+  const sy = Math.floor(startY);
+  if (sx < 0 || sy < 0 || sx >= width || sy >= height) return null;
+
+  const startIdx = (sy * width + sx) * 4;
+  const sr = data[startIdx];
+  const sg = data[startIdx + 1];
+  const sb = data[startIdx + 2];
+  const sa = data[startIdx + 3];
+
+  const maxDist = Math.max(0, tolerance) * 4;
+  const visited = new Uint8Array(width * height);
+  const stack: number[] = [sx, sy];
+  let count = 0;
+
+  const matches = (pixelOffset: number): boolean => {
+    const idx = pixelOffset * 4;
+    const dist =
+      Math.abs(data[idx] - sr) +
+      Math.abs(data[idx + 1] - sg) +
+      Math.abs(data[idx + 2] - sb) +
+      Math.abs(data[idx + 3] - sa);
+    return dist <= maxDist;
+  };
+
+  while (stack.length > 0) {
+    const y = stack.pop()!;
+    const x = stack.pop()!;
+    let lx = x;
+    while (lx >= 0 && !visited[y * width + lx] && matches(y * width + lx)) {
+      lx--;
+    }
+    lx++;
+
+    let spanAbove = false;
+    let spanBelow = false;
+    while (lx < width && !visited[y * width + lx] && matches(y * width + lx)) {
+      const pOffset = y * width + lx;
+      visited[pOffset] = 1;
+      count++;
+
+      if (y > 0) {
+        const upOffset = (y - 1) * width + lx;
+        const upMatches = !visited[upOffset] && matches(upOffset);
+        if (!spanAbove && upMatches) {
+          stack.push(lx, y - 1);
+          spanAbove = true;
+        } else if (spanAbove && !upMatches) {
+          spanAbove = false;
+        }
+      }
+      if (y < height - 1) {
+        const downOffset = (y + 1) * width + lx;
+        const downMatches = !visited[downOffset] && matches(downOffset);
+        if (!spanBelow && downMatches) {
+          stack.push(lx, y + 1);
+          spanBelow = true;
+        } else if (spanBelow && !downMatches) {
+          spanBelow = false;
+        }
+      }
+      lx++;
+    }
+  }
+
+  if (count === 0) return null;
+
+  const rounds = Math.max(0, Math.min(3, Math.round(expandPx)));
+  if (rounds === 0) return visited;
+
+  let frontier = visited;
+  for (let r = 0; r < rounds; r++) {
+    const nextFrontier = new Uint8Array(frontier);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const p = y * width + x;
+        if (!frontier[p]) continue;
+        if (x > 0) nextFrontier[p - 1] = 1;
+        if (x < width - 1) nextFrontier[p + 1] = 1;
+        if (y > 0) nextFrontier[p - width] = 1;
+        if (y < height - 1) nextFrontier[p + width] = 1;
+      }
+    }
+    frontier = nextFrontier;
+  }
+  return frontier;
 }

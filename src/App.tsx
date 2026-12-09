@@ -15,7 +15,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { CanvasStage } from './components/CanvasStage';
+import { CanvasStage, type CanvasTransformApi } from './components/CanvasStage';
 import { DidacticDrawer } from './components/DidacticDrawer';
 import { ExportModal } from './components/ExportModal';
 import { LayersPanel } from './components/LayersPanel';
@@ -41,6 +41,7 @@ import type {
   StudioTheme,
   ToolId,
   TracingConfig,
+  TransformControlInfo,
 } from './types/studio';
 import { createMannequinInCanvas } from './utils/didacticData';
 import {
@@ -50,6 +51,7 @@ import {
 } from './utils/drawingMath';
 import {
   applyColorFilterToPixels,
+  createScreentoneCanvasPattern,
   generateFocusLines,
   generateMangaPanels,
   generateSpeedLines,
@@ -99,6 +101,39 @@ function canvasToPngDataUrlAsync(c: HTMLCanvasElement): Promise<string> {
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function renderLayersWithClipping(
+  ctx: CanvasRenderingContext2D,
+  targetW: number,
+  targetH: number,
+  targetLayers: LayerMeta[],
+  canvasMap: Map<string, HTMLCanvasElement>
+) {
+  const scratch = createOffscreenCanvas(targetW, targetH);
+  const sCtx = scratch.getContext('2d')!;
+  let lastBase: HTMLCanvasElement | null = null;
+
+  for (const l of targetLayers) {
+    if (!l.visible) continue;
+    const lc = canvasMap.get(l.id);
+    if (!lc) continue;
+    ctx.save();
+    ctx.globalAlpha = l.opacity;
+    ctx.globalCompositeOperation = l.blendMode;
+    if (l.clipped && lastBase) {
+      sCtx.clearRect(0, 0, targetW, targetH);
+      sCtx.globalCompositeOperation = 'source-over';
+      sCtx.drawImage(lastBase, 0, 0, targetW, targetH);
+      sCtx.globalCompositeOperation = 'source-in';
+      sCtx.drawImage(lc, 0, 0, targetW, targetH);
+      ctx.drawImage(scratch, 0, 0, targetW, targetH);
+    } else {
+      lastBase = lc;
+      ctx.drawImage(lc, 0, 0, targetW, targetH);
+    }
+    ctx.restore();
+  }
 }
 
 export default function App() {
@@ -162,6 +197,7 @@ export default function App() {
     smoothing: 0.35,
     stabilizerRope: 0,
     pressureEnabled: true,
+    pressureGamma: 1,
     taperEnabled: true,
     taperStart: 25,
     taperEnd: 75,
@@ -169,6 +205,7 @@ export default function App() {
     shapeFillMode: 'stroke',
     polygonSides: 6,
     polygonStar: false,
+    fillMode: 'solid',
     fillTolerance: 28,
     fillExpand: 1,
     screentoneKind: 'dots',
@@ -185,6 +222,8 @@ export default function App() {
   });
 
   const [colorFilter, setColorFilter] = useState<ColorFilterMode>('color');
+  const [bwThreshold, setBwThreshold] = useState<number>(138);
+  const [transparentPng, setTransparentPng] = useState<boolean>(false);
   const [zoom, setZoom] = useState<number>(0.72);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [rotationDeg, setRotationDeg] = useState<number>(0);
@@ -223,13 +262,17 @@ export default function App() {
     extractedPalette: [],
   });
 
-  // Editable Speech Bubbles, Onomatopoeias & Lasso Selection
+  // Editable Speech Bubbles, Onomatopoeias, Selections & Floating Transform
   const [speechItems, setSpeechItems] = useState<SpeechItem[]>([]);
   const [selectedSpeechId, setSelectedSpeechId] = useState<string | null>(null);
   const [lassoPolygon, setLassoPolygon] = useState<Array<{ x: number; y: number }>>([]);
+  const [selectionMask, setSelectionMask] = useState<Uint8Array | null>(null);
+  const [transformInfo, setTransformInfo] = useState<TransformControlInfo | null>(null);
+  const transformApiRef = useRef<CanvasTransformApi | null>(null);
 
-  // Timelapse Frames (scaled JPEG snapshots captured on stroke commits)
+  // Timelapse Frames (scaled JPEG snapshots captured on stroke commits, per page)
   const timelapseFramesRef = useRef<string[]>([]);
+  const pageTimelapsesRef = useRef<Map<string, string[]>>(new Map());
   const [timelapseCount, setTimelapseCount] = useState<number>(0);
 
   // Challenges
@@ -244,11 +287,13 @@ export default function App() {
   const [exportOpen, setExportOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  // Unlimited Undo/Redo Stack
+  // Unlimited Undo/Redo Stack (cached per page)
   const historyRef = useRef<HistoryEntry[]>([]);
   const historyIndexRef = useRef<number>(-1);
+  const pageHistoriesRef = useRef<Map<string, { entries: HistoryEntry[]; index: number }>>(new Map());
   const [historyMeta, setHistoryMeta] = useState({ canUndo: false, canRedo: false, count: 0 });
   const isHydratedRef = useRef(false);
+  const exportJsonShortcutRef = useRef<() => void>(() => {});
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -300,16 +345,7 @@ export default function App() {
 
         tCtx.fillStyle = '#FFFFFF';
         tCtx.fillRect(0, 0, tw, th);
-        for (const l of currentLayers) {
-          if (!l.visible) continue;
-          const lc = layerCanvasesRef.current.get(l.id);
-          if (!lc) continue;
-          tCtx.save();
-          tCtx.globalAlpha = l.opacity;
-          tCtx.globalCompositeOperation = l.blendMode;
-          tCtx.drawImage(lc, 0, 0, tw, th);
-          tCtx.restore();
-        }
+        renderLayersWithClipping(tCtx, tw, th, currentLayers, layerCanvasesRef.current);
         if (currentSpeech.length > 0) {
           tCtx.save();
           tCtx.scale(scale, scale);
@@ -418,6 +454,11 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
 
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        exportJsonShortcutRef.current();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
@@ -438,8 +479,23 @@ export default function App() {
       else if (k === 'g') setTool('fill');
       else if (k === 'i') setTool('eyedropper');
       else if (k === 'l') setTool('lasso');
+      else if (k === 'w') setTool('wand');
+      else if (k === 't') setTool('transform');
       else if (k === 'f') setFlippedH((v) => !v);
-      else if (e.key === '[') setBrush((b) => ({ ...b, size: Math.max(1, b.size - 2) }));
+      else if (k === 'r') {
+        const delta = e.shiftKey ? -15 : 15;
+        setRotationDeg((deg) => {
+          let next = deg + delta;
+          while (next > 180) next -= 360;
+          while (next < -180) next += 360;
+          return next;
+        });
+      } else if (e.key === '0') {
+        setZoom(1);
+        setPan({ x: 0, y: 0 });
+        setRotationDeg(0);
+        setFlippedH(false);
+      } else if (e.key === '[') setBrush((b) => ({ ...b, size: Math.max(1, b.size - 2) }));
       else if (e.key === ']') setBrush((b) => ({ ...b, size: Math.min(90, b.size + 2) }));
     };
     window.addEventListener('keydown', onKey);
@@ -610,9 +666,20 @@ export default function App() {
     };
   }, [layers, activeLayerId, speechItems, renderTick, canvasSize, activePageId, pages]);
 
+  const saveCurrentPageCaches = () => {
+    pageHistoriesRef.current.set(activePageId, {
+      entries: [...historyRef.current],
+      index: historyIndexRef.current,
+    });
+    pageTimelapsesRef.current.set(activePageId, [...timelapseFramesRef.current]);
+  };
+
   // Multi-Page Manga Switching
   const handleSelectPage = async (targetPageId: string) => {
     if (targetPageId === activePageId) return;
+    transformApiRef.current?.cancelTransform();
+    saveCurrentPageCaches();
+
     const updatedPages = snapshotActivePage();
     const targetPg = updatedPages.find((p) => p.id === targetPageId);
     if (!targetPg) return;
@@ -631,17 +698,31 @@ export default function App() {
     setSpeechItems(targetPg.speechItems);
     setSelectedSpeechId(null);
     setLassoPolygon([]);
+    setSelectionMask(null);
     setRenderTick((t) => t + 1);
 
-    // Reset page-local undo stack cleanly to target page initial state
-    historyRef.current = [];
-    historyIndexRef.current = -1;
-    setTimeout(() => {
-      commitHistory(`Abrir ${targetPg.name}`, targetPg.layers, targetPg.activeLayerId, targetPg.speechItems);
-    }, 30);
+    const cachedTimelapse = pageTimelapsesRef.current.get(targetPageId);
+    timelapseFramesRef.current = cachedTimelapse ? [...cachedTimelapse] : [];
+    setTimelapseCount(timelapseFramesRef.current.length);
+
+    const cachedHistory = pageHistoriesRef.current.get(targetPageId);
+    if (cachedHistory && cachedHistory.entries.length > 0) {
+      historyRef.current = [...cachedHistory.entries];
+      historyIndexRef.current = cachedHistory.index;
+      syncHistoryFlags();
+    } else {
+      historyRef.current = [];
+      historyIndexRef.current = -1;
+      setTimeout(() => {
+        commitHistory(`Abrir ${targetPg.name}`, targetPg.layers, targetPg.activeLayerId, targetPg.speechItems);
+      }, 30);
+    }
   };
 
   const handleAddPage = async () => {
+    transformApiRef.current?.cancelTransform();
+    saveCurrentPageCaches();
+
     const updatedPages = snapshotActivePage();
     const newId = makeId('page');
     const lBase = makeId('layer');
@@ -670,8 +751,12 @@ export default function App() {
     setActiveLayerId(lInk);
     setSpeechItems([]);
     setSelectedSpeechId(null);
+    setLassoPolygon([]);
+    setSelectionMask(null);
     setRenderTick((t) => t + 1);
 
+    timelapseFramesRef.current = [];
+    setTimelapseCount(0);
     historyRef.current = [];
     historyIndexRef.current = -1;
     setTimeout(() => {
@@ -697,7 +782,15 @@ export default function App() {
     showToast(`Página duplicada: ${dup.name}`);
   };
 
+  const handleRenamePage = (id: string, name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    setPages((prev) => prev.map((p) => (p.id === id ? { ...p, name: trimmed } : p)));
+  };
+
   const handleDeletePage = async (id: string) => {
+    transformApiRef.current?.cancelTransform();
+
     if (pages.length <= 1) {
       const lBase = makeId('layer');
       const lInk = makeId('layer');
@@ -719,6 +812,8 @@ export default function App() {
       };
 
       layerCanvasesRef.current = freshMap;
+      pageHistoriesRef.current.clear();
+      pageTimelapsesRef.current.clear();
       setPages([freshPage]);
       setActivePageId('page-1');
       setLayers(freshLayers);
@@ -726,8 +821,11 @@ export default function App() {
       setSpeechItems([]);
       setSelectedSpeechId(null);
       setLassoPolygon([]);
+      setSelectionMask(null);
       setRenderTick((t) => t + 1);
 
+      timelapseFramesRef.current = [];
+      setTimelapseCount(0);
       historyRef.current = [];
       historyIndexRef.current = -1;
       setTimeout(() => {
@@ -737,6 +835,8 @@ export default function App() {
       return;
     }
 
+    pageHistoriesRef.current.delete(id);
+    pageTimelapsesRef.current.delete(id);
     const updatedPages = snapshotActivePage();
     const remaining = updatedPages.filter((p) => p.id !== id);
     if (id === activePageId) {
@@ -754,13 +854,25 @@ export default function App() {
       setSpeechItems(nextPg.speechItems);
       setSelectedSpeechId(null);
       setLassoPolygon([]);
+      setSelectionMask(null);
       setRenderTick((t) => t + 1);
 
-      historyRef.current = [];
-      historyIndexRef.current = -1;
-      setTimeout(() => {
-        commitHistory(`Abrir ${nextPg.name}`, nextPg.layers, nextPg.activeLayerId, nextPg.speechItems);
-      }, 30);
+      const cachedTimelapse = pageTimelapsesRef.current.get(nextPg.id);
+      timelapseFramesRef.current = cachedTimelapse ? [...cachedTimelapse] : [];
+      setTimelapseCount(timelapseFramesRef.current.length);
+
+      const cachedHistory = pageHistoriesRef.current.get(nextPg.id);
+      if (cachedHistory && cachedHistory.entries.length > 0) {
+        historyRef.current = [...cachedHistory.entries];
+        historyIndexRef.current = cachedHistory.index;
+        syncHistoryFlags();
+      } else {
+        historyRef.current = [];
+        historyIndexRef.current = -1;
+        setTimeout(() => {
+          commitHistory(`Abrir ${nextPg.name}`, nextPg.layers, nextPg.activeLayerId, nextPg.speechItems);
+        }, 30);
+      }
     }
     setPages(remaining);
     showToast('Página eliminada.');
@@ -768,6 +880,7 @@ export default function App() {
 
   const handleClearPage = (id: string) => {
     if (id === activePageId) {
+      transformApiRef.current?.cancelTransform();
       for (const l of layers) {
         const c = layerCanvasesRef.current.get(l.id);
         c?.getContext('2d')?.clearRect(0, 0, canvasSize.width, canvasSize.height);
@@ -775,6 +888,7 @@ export default function App() {
       setSpeechItems([]);
       setSelectedSpeechId(null);
       setLassoPolygon([]);
+      setSelectionMask(null);
       setRenderTick((t) => t + 1);
       commitHistory('Borrar contenido de página', layers, activeLayerId, []);
       showToast('Contenido de la página borrado.');
@@ -831,6 +945,30 @@ export default function App() {
     img.src = tracing.imageDataUrl;
   };
 
+  const handleSelectTool = useCallback(
+    (nextTool: ToolId) => {
+      const inkNibs: ToolId[] = [
+        'gpen',
+        'marupen',
+        'kabura',
+        'schoolpen',
+        'fudepen',
+        'millipen',
+      ];
+      if (nextTool === 'bluepencil' && ['#111827', '#374151'].includes(color.toUpperCase())) {
+        setColor('#38BDF8');
+      } else if (
+        tool === 'bluepencil' &&
+        inkNibs.includes(nextTool) &&
+        color.toUpperCase() === '#38BDF8'
+      ) {
+        setColor('#111827');
+      }
+      setTool(nextTool);
+    },
+    [tool, color]
+  );
+
   // Mode Switching
   const handleModeChange = (nextMode: StudioMode) => {
     setMode(nextMode);
@@ -838,7 +976,18 @@ export default function App() {
       setTool('gpen');
     } else if (
       nextMode === 'conventional' &&
-      ['gpen', 'marupen', 'kabura', 'screentone'].includes(tool)
+      [
+        'gpen',
+        'marupen',
+        'kabura',
+        'bluepencil',
+        'mechpencil',
+        'schoolpen',
+        'fudepen',
+        'millipen',
+        'whiteink',
+        'screentone',
+      ].includes(tool)
     ) {
       setTool('brush');
     }
@@ -1004,9 +1153,25 @@ export default function App() {
     setRenderTick((t) => t + 1);
   };
 
-  // Lasso Actions
-  const handleFillLasso = () => {
-    if (lassoPolygon.length < 3) return;
+  const handleRenameLayer = (id: string, name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const nextLayers = layers.map((l) => (l.id === id ? { ...l, name: trimmed } : l));
+    setLayers(nextLayers);
+    setRenderTick((t) => t + 1);
+    commitHistory('Renombrar capa', nextLayers, activeLayerId);
+  };
+
+  // Unified Selection Actions (Lasso Polygon + Magic Wand Mask)
+  const hasSelectionBounds = () => {
+    const hasLasso = lassoPolygon.length > 2;
+    const hasMask = selectionMask !== null && selectionMask.length === canvasSize.width * canvasSize.height;
+    return { hasLasso, hasMask, any: hasLasso || hasMask };
+  };
+
+  const handleFillSelectionSolid = () => {
+    const bounds = hasSelectionBounds();
+    if (!bounds.any) return;
     const layer = layers.find((l) => l.id === activeLayerId);
     if (!layer || layer.locked) return;
     const c = layerCanvasesRef.current.get(layer.id);
@@ -1017,40 +1182,122 @@ export default function App() {
     const [fr, fg, fb, fa] = hexToRgba(color, Math.round(brush.opacity * 255));
     for (let y = 0; y < c.height; y++) {
       for (let x = 0; x < c.width; x++) {
-        if (isPointInPolygon(x, y, lassoPolygon)) {
-          const i = (y * c.width + x) * 4;
-          img.data[i] = fr;
-          img.data[i + 1] = fg;
-          img.data[i + 2] = fb;
-          img.data[i + 3] = fa;
-        }
+        const idx = y * c.width + x;
+        if (bounds.hasMask && selectionMask![idx] !== 1) continue;
+        if (bounds.hasLasso && !isPointInPolygon(x, y, lassoPolygon)) continue;
+        const i = idx * 4;
+        if (layer.alphaLock && img.data[i + 3] === 0) continue;
+        img.data[i] = fr;
+        img.data[i + 1] = fg;
+        img.data[i + 2] = fb;
+        img.data[i + 3] = layer.alphaLock ? img.data[i + 3] : fa;
       }
     }
     ctx.putImageData(img, 0, 0);
     setRenderTick((t) => t + 1);
-    commitHistory('Rellenar lazo');
+    commitHistory('Rellenar selección');
   };
 
-  const handleClearLassoArea = () => {
-    if (lassoPolygon.length < 3) return;
+  const handleFillSelectionScreentone = () => {
+    const bounds = hasSelectionBounds();
+    if (!bounds.any) return;
     const layer = layers.find((l) => l.id === activeLayerId);
     if (!layer || layer.locked) return;
     const c = layerCanvasesRef.current.get(layer.id);
-    const ctx = c?.getContext('2d');
-    if (!ctx) return;
+    const ctx = c?.getContext('2d', { willReadFrequently: true });
+    if (!ctx || !c) return;
 
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(lassoPolygon[0].x, lassoPolygon[0].y);
-    for (let i = 1; i < lassoPolygon.length; i++) {
-      ctx.lineTo(lassoPolygon[i].x, lassoPolygon[i].y);
+    const patCanvas = createOffscreenCanvas(c.width, c.height);
+    const pCtx = patCanvas.getContext('2d', { willReadFrequently: true });
+    if (!pCtx) return;
+
+    pCtx.fillStyle = createScreentoneCanvasPattern(
+      pCtx,
+      color,
+      brush.screentoneKind,
+      brush.screentoneDensity,
+      brush.screentoneAngle
+    );
+    pCtx.fillRect(0, 0, c.width, c.height);
+
+    const patData = pCtx.getImageData(0, 0, c.width, c.height).data;
+    const dst = ctx.getImageData(0, 0, c.width, c.height);
+    const opacity = Math.max(0.05, brush.opacity);
+
+    for (let y = 0; y < c.height; y++) {
+      for (let x = 0; x < c.width; x++) {
+        const idx = y * c.width + x;
+        if (bounds.hasMask && selectionMask![idx] !== 1) continue;
+        if (bounds.hasLasso && !isPointInPolygon(x, y, lassoPolygon)) continue;
+        const i = idx * 4;
+        if (layer.alphaLock && dst.data[i + 3] === 0) continue;
+        const sa = (patData[i + 3] / 255) * opacity;
+        if (sa <= 0) continue;
+        const da = dst.data[i + 3] / 255;
+        const outA = sa + da * (1 - sa);
+        if (outA > 0) {
+          dst.data[i] = Math.round((patData[i] * sa + dst.data[i] * da * (1 - sa)) / outA);
+          dst.data[i + 1] = Math.round((patData[i + 1] * sa + dst.data[i + 1] * da * (1 - sa)) / outA);
+          dst.data[i + 2] = Math.round((patData[i + 2] * sa + dst.data[i + 2] * da * (1 - sa)) / outA);
+          if (!layer.alphaLock) {
+            dst.data[i + 3] = Math.round(outA * 255);
+          }
+        }
+      }
     }
-    ctx.closePath();
-    ctx.clip();
-    ctx.clearRect(0, 0, canvasSize.width, canvasSize.height);
-    ctx.restore();
+    ctx.putImageData(dst, 0, 0);
     setRenderTick((t) => t + 1);
-    commitHistory('Borrar área de lazo');
+    commitHistory('Trama en selección');
+  };
+
+  const handleClearSelectionArea = () => {
+    const bounds = hasSelectionBounds();
+    if (!bounds.any) return;
+    const layer = layers.find((l) => l.id === activeLayerId);
+    if (!layer || layer.locked) return;
+    const c = layerCanvasesRef.current.get(layer.id);
+    const ctx = c?.getContext('2d', { willReadFrequently: true });
+    if (!ctx || !c) return;
+
+    const img = ctx.getImageData(0, 0, c.width, c.height);
+    for (let y = 0; y < c.height; y++) {
+      for (let x = 0; x < c.width; x++) {
+        const idx = y * c.width + x;
+        if (bounds.hasMask && selectionMask![idx] !== 1) continue;
+        if (bounds.hasLasso && !isPointInPolygon(x, y, lassoPolygon)) continue;
+        const i = idx * 4;
+        img.data[i] = 0;
+        img.data[i + 1] = 0;
+        img.data[i + 2] = 0;
+        img.data[i + 3] = 0;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    setRenderTick((t) => t + 1);
+    commitHistory('Borrar área seleccionada');
+  };
+
+  const handleInvertSelection = () => {
+    const bounds = hasSelectionBounds();
+    if (!bounds.any) return;
+    const total = canvasSize.width * canvasSize.height;
+    const inverted = new Uint8Array(total);
+    for (let y = 0; y < canvasSize.height; y++) {
+      for (let x = 0; x < canvasSize.width; x++) {
+        const idx = y * canvasSize.width + x;
+        const wasMask = !bounds.hasMask || selectionMask![idx] === 1;
+        const wasLasso = !bounds.hasLasso || isPointInPolygon(x, y, lassoPolygon);
+        inverted[idx] = wasMask && wasLasso ? 0 : 1;
+      }
+    }
+    setLassoPolygon([]);
+    setSelectionMask(inverted);
+    showToast('Selección invertida.');
+  };
+
+  const handleClearAllSelection = () => {
+    setLassoPolygon([]);
+    setSelectionMask(null);
   };
 
   // Manga Panel Generator & Quick Effect Line Stamps
@@ -1167,7 +1414,7 @@ export default function App() {
     const availH = window.innerHeight - 130;
     const availW = window.innerWidth - (window.innerWidth >= 768 ? 410 : 32);
     const z = Math.min(availW / canvasSize.width, availH / canvasSize.height, 1.5);
-    setZoom(Math.max(0.25, Math.min(4, Number(z.toFixed(2)))));
+    setZoom(Math.max(0.1, Math.min(32, Number(z.toFixed(2)))));
     setPan({ x: 0, y: 0 });
   };
 
@@ -1224,6 +1471,30 @@ export default function App() {
     commitHistory('Eliminar texto', undefined, undefined, next);
   };
 
+  function wrapSpeechParagraphs(
+    ctx: CanvasRenderingContext2D,
+    text: string,
+    maxWidth: number
+  ): string[] {
+    const paragraphs = text.split(/\r?\n/);
+    const lines: string[] = [];
+    for (const para of paragraphs) {
+      const words = para.split(' ');
+      let current = '';
+      for (const word of words) {
+        const candidate = current ? `${current} ${word}` : word;
+        if (ctx.measureText(candidate).width <= maxWidth || !current) {
+          current = candidate;
+        } else {
+          lines.push(current);
+          current = word;
+        }
+      }
+      lines.push(current);
+    }
+    return lines;
+  }
+
   function renderSpeechItemToCtx(ctx: CanvasRenderingContext2D, item: SpeechItem) {
     ctx.save();
     if (item.kind === 'bubble' && item.style !== 'caption') {
@@ -1274,16 +1545,59 @@ export default function App() {
       ctx.font = `600 ${item.fontSize}px "DM Sans", sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(item.text, 0, 0, w - 20);
+
+      if (item.vertical) {
+        const cols = item.text.split(/\r?\n/);
+        const colStep = item.fontSize * 1.18;
+        const charStep = item.fontSize * 1.05;
+        const startX = ((cols.length - 1) * colStep) / 2;
+        cols.forEach((col, cIdx) => {
+          const chars = Array.from(col);
+          const colX = startX - cIdx * colStep;
+          const startY = -((chars.length - 1) * charStep) / 2;
+          chars.forEach((ch, rIdx) => {
+            ctx.fillText(ch, colX, startY + rIdx * charStep);
+          });
+        });
+      } else {
+        const lines = wrapSpeechParagraphs(ctx, item.text, Math.max(40, w - 26));
+        const lineH = item.fontSize * 1.18;
+        const startY = -((lines.length - 1) * lineH) / 2;
+        lines.forEach((line, idx) => {
+          ctx.fillText(line, 0, startY + idx * lineH, w - 20);
+        });
+      }
     } else {
       ctx.font = `800 ${item.fontSize}px "Plus Jakarta Sans", sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.lineWidth = 4;
       ctx.strokeStyle = '#FFFFFF';
-      ctx.strokeText(item.text, 0, 0);
       ctx.fillStyle = item.color;
-      ctx.fillText(item.text, 0, 0);
+
+      if (item.vertical) {
+        const cols = item.text.split(/\r?\n/);
+        const colStep = item.fontSize * 1.15;
+        const charStep = item.fontSize * 1.02;
+        const startX = ((cols.length - 1) * colStep) / 2;
+        cols.forEach((col, cIdx) => {
+          const chars = Array.from(col);
+          const colX = startX - cIdx * colStep;
+          const startY = -((chars.length - 1) * charStep) / 2;
+          chars.forEach((ch, rIdx) => {
+            ctx.strokeText(ch, colX, startY + rIdx * charStep);
+            ctx.fillText(ch, colX, startY + rIdx * charStep);
+          });
+        });
+      } else {
+        const lines = item.text.split(/\r?\n/);
+        const lineH = item.fontSize * 1.12;
+        const startY = -((lines.length - 1) * lineH) / 2;
+        lines.forEach((line, idx) => {
+          ctx.strokeText(line, 0, startY + idx * lineH);
+          ctx.fillText(line, 0, startY + idx * lineH);
+        });
+      }
     }
     ctx.restore();
   }
@@ -1310,36 +1624,15 @@ export default function App() {
   };
 
   // Build Flattened Export Canvas
-  const buildExportCanvas = (): HTMLCanvasElement => {
+  const buildExportCanvas = (options: { transparentBg?: boolean } = {}): HTMLCanvasElement => {
     const out = createOffscreenCanvas(canvasSize.width, canvasSize.height);
     const ctx = out.getContext('2d', { willReadFrequently: true })!;
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, out.width, out.height);
-
-    const scratch = createOffscreenCanvas(canvasSize.width, canvasSize.height);
-    const sCtx = scratch.getContext('2d')!;
-    let lastBase: HTMLCanvasElement | null = null;
-
-    for (const l of layers) {
-      if (!l.visible) continue;
-      const lc = layerCanvasesRef.current.get(l.id);
-      if (!lc) continue;
-      ctx.save();
-      ctx.globalAlpha = l.opacity;
-      ctx.globalCompositeOperation = l.blendMode;
-      if (l.clipped && lastBase) {
-        sCtx.clearRect(0, 0, scratch.width, scratch.height);
-        sCtx.globalCompositeOperation = 'source-over';
-        sCtx.drawImage(lastBase, 0, 0);
-        sCtx.globalCompositeOperation = 'source-in';
-        sCtx.drawImage(lc, 0, 0);
-        ctx.drawImage(scratch, 0, 0);
-      } else {
-        lastBase = lc;
-        ctx.drawImage(lc, 0, 0);
-      }
-      ctx.restore();
+    if (!options.transparentBg) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, out.width, out.height);
     }
+
+    renderLayersWithClipping(ctx, out.width, out.height, layers, layerCanvasesRef.current);
 
     for (const item of speechItems) {
       renderSpeechItemToCtx(ctx, item);
@@ -1347,7 +1640,7 @@ export default function App() {
 
     if (colorFilter !== 'color') {
       const imgData = ctx.getImageData(0, 0, out.width, out.height);
-      applyColorFilterToPixels(imgData.data, colorFilter);
+      applyColorFilterToPixels(imgData.data, colorFilter, bwThreshold);
       ctx.putImageData(imgData, 0, 0);
     }
 
@@ -1356,24 +1649,22 @@ export default function App() {
 
   const triggerDownload = (blobOrUrl: Blob | string, filename: string) => {
     const a = document.createElement('a');
-    if (typeof blobOrUrl === 'string') {
-      a.href = blobOrUrl;
-    } else {
-      a.href = URL.createObjectURL(blobOrUrl);
-    }
+    const objectUrl =
+      typeof blobOrUrl === 'string' ? blobOrUrl : URL.createObjectURL(blobOrUrl);
+    a.href = objectUrl;
     a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
     if (typeof blobOrUrl !== 'string') {
-      setTimeout(() => URL.revokeObjectURL(blobOrUrl.toString()), 2000);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 2000);
     }
   };
 
   const handleExportPng = () => {
-    const out = buildExportCanvas();
+    const out = buildExportCanvas({ transparentBg: transparentPng });
     triggerDownload(out.toDataURL('image/png'), `tintastudio-${Date.now()}.png`);
-    showToast('Imagen PNG exportada.');
+    showToast(transparentPng ? 'PNG transparente exportado.' : 'Imagen PNG exportada.');
   };
 
   const handleExportJpg = () => {
@@ -1407,22 +1698,13 @@ export default function App() {
       const ctx = out.getContext('2d', { willReadFrequently: true })!;
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, 0, out.width, out.height);
-      for (const l of pg.layers) {
-        if (!l.visible) continue;
-        const lc = map.get(l.id);
-        if (!lc) continue;
-        ctx.save();
-        ctx.globalAlpha = l.opacity;
-        ctx.globalCompositeOperation = l.blendMode;
-        ctx.drawImage(lc, 0, 0);
-        ctx.restore();
-      }
+      renderLayersWithClipping(ctx, out.width, out.height, pg.layers, map);
       for (const item of pg.speechItems) {
         renderSpeechItemToCtx(ctx, item);
       }
       if (colorFilter !== 'color') {
         const imgData = ctx.getImageData(0, 0, out.width, out.height);
-        applyColorFilterToPixels(imgData.data, colorFilter);
+        applyColorFilterToPixels(imgData.data, colorFilter, bwThreshold);
         ctx.putImageData(imgData, 0, 0);
       }
       pdfInputs.push({
@@ -1457,6 +1739,7 @@ export default function App() {
     triggerDownload(blob, `proyecto-tintastudio-${Date.now()}.json`);
     showToast('Archivo de proyecto .JSON guardado.');
   };
+  exportJsonShortcutRef.current = handleExportProjectJson;
 
   const handleImportProjectJson = (file: File) => {
     const reader = new FileReader();
@@ -1467,6 +1750,9 @@ export default function App() {
           showToast('Archivo JSON inválido.');
           return;
         }
+        transformApiRef.current?.cancelTransform();
+        pageHistoriesRef.current.clear();
+        pageTimelapsesRef.current.clear();
         const w = Number(parsed.width) || DEFAULT_WIDTH;
         const h = Number(parsed.height) || DEFAULT_HEIGHT;
         const restoredPages: MangaPageData[] =
@@ -1493,7 +1779,22 @@ export default function App() {
         setLayers(activePg.layers);
         setActiveLayerId(activePg.activeLayerId);
         setSpeechItems(activePg.speechItems ?? []);
+        setLassoPolygon([]);
+        setSelectionMask(null);
+        timelapseFramesRef.current = [];
+        setTimelapseCount(0);
         setRenderTick((t) => t + 1);
+
+        historyRef.current = [];
+        historyIndexRef.current = -1;
+        setTimeout(() => {
+          commitHistory(
+            'Proyecto importado',
+            activePg.layers,
+            activePg.activeLayerId,
+            activePg.speechItems ?? []
+          );
+        }, 30);
         showToast('Proyecto .JSON cargado.');
       } catch {
         showToast('Error al leer el proyecto .JSON.');
@@ -1615,6 +1916,9 @@ export default function App() {
     map.set(inkId, createOffscreenCanvas(w, h));
     layerCanvasesRef.current = map;
 
+    transformApiRef.current?.cancelTransform();
+    pageHistoriesRef.current.clear();
+    pageTimelapsesRef.current.clear();
     setCanvasSize({ width: w, height: h });
     setPages([
       {
@@ -1632,6 +1936,7 @@ export default function App() {
     setSpeechItems([]);
     setSelectedSpeechId(null);
     setLassoPolygon([]);
+    setSelectionMask(null);
     setMannequin(createMannequinInCanvas('standing', w, h));
     setPerspective((p) => ({
       ...p,
@@ -1645,6 +1950,8 @@ export default function App() {
     timelapseFramesRef.current = [];
     setTimelapseCount(0);
     setRenderTick((t) => t + 1);
+    historyRef.current = [];
+    historyIndexRef.current = -1;
     setTimeout(() => {
       commitHistory('Nuevo lienzo', nextLayers, inkId, []);
     }, 30);
@@ -1778,18 +2085,18 @@ export default function App() {
           <div className="hidden lg:flex items-center gap-1 ml-2 pl-2 border-l border-neutral-200 dark:border-neutral-800">
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.max(0.25, Number((z - 0.15).toFixed(2))))}
+              onClick={() => setZoom((z) => Math.max(0.1, Number((z / 1.25).toFixed(3))))}
               aria-label="Alejar zoom"
               className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800"
             >
               <ZoomOut className="w-4 h-4" />
             </button>
-            <span className="font-mono text-xs w-12 text-center">
+            <span className="font-mono text-xs min-w-[3.5rem] text-center">
               {Math.round(zoom * 100)}%
             </span>
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.min(4, Number((z + 0.15).toFixed(2))))}
+              onClick={() => setZoom((z) => Math.min(32, Number((z * 1.25).toFixed(3))))}
               aria-label="Acercar zoom"
               className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800"
             >
@@ -1851,7 +2158,7 @@ export default function App() {
           activeTool={tool}
           mode={mode}
           leftHanded={leftHanded}
-          onSelectTool={setTool}
+          onSelectTool={handleSelectTool}
           variant="rail"
         />
 
@@ -1891,12 +2198,14 @@ export default function App() {
           color={color}
           brush={brush}
           colorFilter={colorFilter}
+          bwThreshold={bwThreshold}
           zoom={zoom}
           pan={pan}
           rotationDeg={rotationDeg}
           flippedH={flippedH}
           onChangeZoom={setZoom}
           onChangePan={setPan}
+          onChangeRotation={setRotationDeg}
           onPickColor={handleSelectColor}
           onCommitHistory={(lbl) => commitHistory(lbl, undefined, undefined, undefined, activeLayerId)}
           onUndoGesture={handleUndo}
@@ -1920,6 +2229,10 @@ export default function App() {
           onUpdateSpeech={handleUpdateSpeech}
           lassoPolygon={lassoPolygon}
           onChangeLassoPolygon={setLassoPolygon}
+          selectionMask={selectionMask}
+          onChangeSelectionMask={setSelectionMask}
+          onTransformStateChange={setTransformInfo}
+          transformApiRef={transformApiRef}
           onNotifyBlocked={showToast}
         />
 
@@ -1986,6 +2299,8 @@ export default function App() {
                 onTogglePrintGuides={setShowPrintGuides}
                 colorFilter={colorFilter}
                 onChangeColorFilter={setColorFilter}
+                bwThreshold={bwThreshold}
+                onChangeBwThreshold={setBwThreshold}
                 zoom={zoom}
                 rotationDeg={rotationDeg}
                 flippedH={flippedH}
@@ -2008,9 +2323,17 @@ export default function App() {
                 onStampSpeechItems={handleStampSpeechItems}
                 speechCount={speechItems.length}
                 hasLassoSelection={lassoPolygon.length > 2}
-                onFillLasso={handleFillLasso}
-                onClearLassoArea={handleClearLassoArea}
-                onClearLassoSelection={() => setLassoPolygon([])}
+                hasMaskSelection={selectionMask !== null}
+                onFillSelectionSolid={handleFillSelectionSolid}
+                onFillSelectionScreentone={handleFillSelectionScreentone}
+                onClearSelectionArea={handleClearSelectionArea}
+                onInvertSelection={handleInvertSelection}
+                onClearAllSelection={handleClearAllSelection}
+                onStartTransform={() => transformApiRef.current?.startTransform()}
+                transformInfo={transformInfo}
+                onUpdateTransformControls={(patch) => transformApiRef.current?.updateTransform(patch)}
+                onCommitTransform={() => transformApiRef.current?.commitTransform()}
+                onCancelTransform={() => transformApiRef.current?.cancelTransform()}
               />
             )}
             {rightTab === 'layers' && (
@@ -2027,6 +2350,7 @@ export default function App() {
                 onFlipLayerV={handleFlipLayerV}
                 onInvertLayer={handleInvertLayer}
                 onClearLayer={handleClearLayer}
+                onRenameLayer={handleRenameLayer}
                 onUpdateLayer={handleUpdateLayer}
               />
             )}
@@ -2040,6 +2364,7 @@ export default function App() {
                 onDeletePage={handleDeletePage}
                 onClearPage={handleClearPage}
                 onMovePage={handleMovePage}
+                onRenamePage={handleRenamePage}
               />
             )}
           </div>
@@ -2154,7 +2479,7 @@ export default function App() {
                 activeTool={tool}
                 mode={mode}
                 onSelectTool={(t) => {
-                  setTool(t);
+                  handleSelectTool(t);
                   setMobileSheet('none');
                 }}
                 variant="grid"
@@ -2179,6 +2504,8 @@ export default function App() {
                 onTogglePrintGuides={setShowPrintGuides}
                 colorFilter={colorFilter}
                 onChangeColorFilter={setColorFilter}
+                bwThreshold={bwThreshold}
+                onChangeBwThreshold={setBwThreshold}
                 zoom={zoom}
                 rotationDeg={rotationDeg}
                 flippedH={flippedH}
@@ -2201,9 +2528,17 @@ export default function App() {
                 onStampSpeechItems={handleStampSpeechItems}
                 speechCount={speechItems.length}
                 hasLassoSelection={lassoPolygon.length > 2}
-                onFillLasso={handleFillLasso}
-                onClearLassoArea={handleClearLassoArea}
-                onClearLassoSelection={() => setLassoPolygon([])}
+                hasMaskSelection={selectionMask !== null}
+                onFillSelectionSolid={handleFillSelectionSolid}
+                onFillSelectionScreentone={handleFillSelectionScreentone}
+                onClearSelectionArea={handleClearSelectionArea}
+                onInvertSelection={handleInvertSelection}
+                onClearAllSelection={handleClearAllSelection}
+                onStartTransform={() => transformApiRef.current?.startTransform()}
+                transformInfo={transformInfo}
+                onUpdateTransformControls={(patch) => transformApiRef.current?.updateTransform(patch)}
+                onCommitTransform={() => transformApiRef.current?.commitTransform()}
+                onCancelTransform={() => transformApiRef.current?.cancelTransform()}
               />
             )}
             {mobileSheet === 'layers' && (
@@ -2220,6 +2555,7 @@ export default function App() {
                 onFlipLayerV={handleFlipLayerV}
                 onInvertLayer={handleInvertLayer}
                 onClearLayer={handleClearLayer}
+                onRenameLayer={handleRenameLayer}
                 onUpdateLayer={handleUpdateLayer}
               />
             )}
@@ -2233,6 +2569,7 @@ export default function App() {
                 onDeletePage={handleDeletePage}
                 onClearPage={handleClearPage}
                 onMovePage={handleMovePage}
+                onRenamePage={handleRenamePage}
               />
             )}
           </div>
@@ -2257,6 +2594,8 @@ export default function App() {
         timelapseCount={timelapseCount}
         leftHanded={leftHanded}
         onToggleLeftHanded={() => setLeftHanded((v) => !v)}
+        transparentPng={transparentPng}
+        onToggleTransparentPng={() => setTransparentPng((v) => !v)}
         onExportPng={handleExportPng}
         onExportJpg={handleExportJpg}
         onExportPdf={handleExportPdf}

@@ -13,6 +13,9 @@ export interface TouchGestureState {
   pinchStartZoom: number;
   pinchLastMid: TouchPointerPoint;
   pinchPan: TouchPointerPoint;
+  pinchStartAngle: number;
+  pinchStartRotation: number;
+  pinchRotationUnlocked: boolean;
   suppressDrawingUntilAllUp: boolean;
 }
 
@@ -27,6 +30,9 @@ export function createTouchGestureState(): TouchGestureState {
     pinchStartZoom: 1,
     pinchLastMid: { x: 0, y: 0 },
     pinchPan: { x: 0, y: 0 },
+    pinchStartAngle: 0,
+    pinchStartRotation: 0,
+    pinchRotationUnlocked: false,
     suppressDrawingUntilAllUp: false,
   };
 }
@@ -45,7 +51,8 @@ export function handleTouchPointerDown(
   y: number,
   currentZoom: number,
   currentPan: TouchPointerPoint,
-  nowMs: number
+  nowMs: number,
+  currentRotation = 0
 ): TouchDownResult {
   state.pointers.set(pointerId, { x, y });
   const count = state.pointers.size;
@@ -66,11 +73,15 @@ export function handleTouchPointerDown(
       const pts = Array.from(state.pointers.values());
       const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
       const mid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+      const angle = (Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x) * 180) / Math.PI;
       state.pinchActive = true;
       state.pinchStartDist = dist;
       state.pinchStartZoom = currentZoom;
       state.pinchLastMid = mid;
       state.pinchPan = { ...currentPan };
+      state.pinchStartAngle = angle;
+      state.pinchStartRotation = currentRotation;
+      state.pinchRotationUnlocked = false;
     }
 
     return {
@@ -103,6 +114,7 @@ export interface TouchMoveResult {
   allowDraw: boolean;
   nextZoom?: number;
   nextPan?: TouchPointerPoint;
+  nextRotation?: number;
 }
 
 export function handleTouchPointerMove(
@@ -129,7 +141,7 @@ export function handleTouchPointerMove(
     const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
     const mid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
     const scaleRatio = dist / Math.max(10, state.pinchStartDist);
-    const nextZoom = Math.max(0.25, Math.min(4, state.pinchStartZoom * scaleRatio));
+    const nextZoom = Math.max(0.1, Math.min(32, state.pinchStartZoom * scaleRatio));
     const nextPan = {
       x: state.pinchPan.x + (mid.x - state.pinchLastMid.x),
       y: state.pinchPan.y + (mid.y - state.pinchLastMid.y),
@@ -137,11 +149,30 @@ export function handleTouchPointerMove(
     state.pinchLastMid = mid;
     state.pinchPan = nextPan;
 
+    const angle = (Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x) * 180) / Math.PI;
+    let deltaAngle = angle - state.pinchStartAngle;
+    while (deltaAngle > 180) deltaAngle -= 360;
+    while (deltaAngle < -180) deltaAngle += 360;
+
+    let nextRotation: number | undefined;
+    if (state.pinchRotationUnlocked || Math.abs(deltaAngle) > 10) {
+      if (!state.pinchRotationUnlocked) {
+        state.pinchRotationUnlocked = true;
+        state.pinchStartAngle = angle;
+        deltaAngle = 0;
+      }
+      let rot = Math.round(state.pinchStartRotation + deltaAngle);
+      while (rot > 180) rot -= 360;
+      while (rot < -180) rot += 360;
+      nextRotation = rot;
+    }
+
     return {
       handledPinch: true,
       allowDraw: false,
       nextZoom,
       nextPan,
+      nextRotation,
     };
   }
 

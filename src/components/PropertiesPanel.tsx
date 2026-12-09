@@ -25,6 +25,7 @@ import type {
   StrokePattern,
   StudioMode,
   ToolId,
+  TransformControlInfo,
 } from '../types/studio';
 import { STUDIO_TOOLS } from './Toolbar';
 
@@ -51,6 +52,43 @@ const PANEL_LAYOUTS: Array<{ id: PanelLayoutId; label: string }> = [
 
 const ONO_PRESETS = ['¡BOOM!', '¡ZAS!', '¡CRACK!', '¡FLASH!', 'ゴゴゴ', 'ドキドキ'];
 
+const MANGAKA_TOOL_TIPS: Partial<Record<ToolId, string>> = {
+  bluepencil:
+    'Lápiz cian no-foto para boceto previo (shitagaki). Trazo seco y ligero para construir poses antes de entintar.',
+  mechpencil:
+    'Mina fina 0.5mm de alta precisión para definir ojos, anatomía y fondos detallados antes del entintado.',
+  gpen:
+    'Plumilla flexible estrella del manga: gran contraste entre líneas finas y gruesas según la presión.',
+  marupen:
+    'Plumilla ultrafina (mapping nib) para detalles de iris, pestañas, mechones y achurados finos.',
+  kabura:
+    'Plumilla Spoon/Kabura de punta firme: variación suave y controlada para contornos limpios y objetos.',
+  schoolpen:
+    'Plumilla japonesa dura intermedia: líneas nítidas y ligeras ideales para pliegues de ropa y fondos.',
+  fudepen:
+    'Pincel de tinta sumi japonesa con máximo rango de grosor y textura de cerdas para cabello, sombras (beta) y acción.',
+  millipen:
+    'Estilógrafo calibrado (tipo Pigma Micron) de grosor uniforme y borde técnico para viñetas, perspectiva y arquitectura.',
+  whiteink:
+    'Tinta blanca opaca (Deleter White): pinta siempre en blanco puro para brillos de ojos, cabello y correcciones.',
+  smudge:
+    'Difumina y mezcla los pigmentos existentes en la capa activa con suavidad orgánica.',
+  wand:
+    'Varita mágica: haz clic o toca un área cerrada para seleccionarla automáticamente y pintar o rellenar dentro.',
+  transform:
+    'Mueve, escala y rota la selección activa o todo el contenido de la capa actual.',
+};
+
+const ZOOM_PRESETS = [
+  { label: '50%', value: 0.5 },
+  { label: '100%', value: 1 },
+  { label: '200%', value: 2 },
+  { label: '400%', value: 4 },
+  { label: '800%', value: 8 },
+  { label: '1600%', value: 16 },
+  { label: '3200%', value: 32 },
+];
+
 interface PropertiesPanelProps {
   mode: StudioMode;
   tool: ToolId;
@@ -69,6 +107,8 @@ interface PropertiesPanelProps {
   onTogglePrintGuides: (show: boolean) => void;
   colorFilter: ColorFilterMode;
   onChangeColorFilter: (m: ColorFilterMode) => void;
+  bwThreshold: number;
+  onChangeBwThreshold: (v: number) => void;
   zoom: number;
   rotationDeg: number;
   flippedH: boolean;
@@ -86,9 +126,17 @@ interface PropertiesPanelProps {
   onStampSpeechItems: () => void;
   speechCount: number;
   hasLassoSelection: boolean;
-  onFillLasso: () => void;
-  onClearLassoArea: () => void;
-  onClearLassoSelection: () => void;
+  hasMaskSelection: boolean;
+  onFillSelectionSolid: () => void;
+  onFillSelectionScreentone: () => void;
+  onClearSelectionArea: () => void;
+  onInvertSelection: () => void;
+  onClearAllSelection: () => void;
+  onStartTransform: () => void;
+  transformInfo: TransformControlInfo | null;
+  onUpdateTransformControls: (patch: { scalePct?: number; angleDeg?: number }) => void;
+  onCommitTransform: () => void;
+  onCancelTransform: () => void;
 }
 
 export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
@@ -109,6 +157,8 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
   onTogglePrintGuides,
   colorFilter,
   onChangeColorFilter,
+  bwThreshold,
+  onChangeBwThreshold,
   zoom,
   rotationDeg,
   flippedH,
@@ -126,9 +176,17 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
   onStampSpeechItems,
   speechCount,
   hasLassoSelection,
-  onFillLasso,
-  onClearLassoArea,
-  onClearLassoSelection,
+  hasMaskSelection,
+  onFillSelectionSolid,
+  onFillSelectionScreentone,
+  onClearSelectionArea,
+  onInvertSelection,
+  onClearAllSelection,
+  onStartTransform,
+  transformInfo,
+  onUpdateTransformControls,
+  onCommitTransform,
+  onCancelTransform,
 }) => {
   const activeToolLabel = STUDIO_TOOLS.find((t) => t.id === tool)?.label ?? 'Herramienta';
   const isFav = favoriteColors.includes(color.toUpperCase());
@@ -136,26 +194,42 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
 
   return (
     <div className="space-y-5 pb-4 text-xs">
-      <div className="pb-2 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between">
-        <span className="font-semibold text-sm text-neutral-900 dark:text-neutral-100">
-          {activeToolLabel}
-        </span>
-        <span className="font-mono text-neutral-500 dark:text-neutral-400">
-          {mode === 'manga' ? 'Modo Manga' : 'Convencional'}
-        </span>
+      <div className="pb-2 border-b border-neutral-200 dark:border-neutral-800 space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-semibold text-sm text-neutral-900 dark:text-neutral-100">
+            {activeToolLabel}
+          </span>
+          <span className="font-mono text-neutral-500 dark:text-neutral-400 shrink-0">
+            {mode === 'manga' ? 'Modo Manga' : 'Convencional'}
+          </span>
+        </div>
+        {MANGAKA_TOOL_TIPS[tool] && (
+          <p className="text-[11px] leading-snug text-neutral-600 dark:text-neutral-400 bg-neutral-50 dark:bg-neutral-900/70 border border-neutral-200 dark:border-neutral-800 rounded-md px-2 py-1.5">
+            {MANGAKA_TOOL_TIPS[tool]}
+          </p>
+        )}
+        {tool === 'bluepencil' && color.toUpperCase() !== '#38BDF8' && (
+          <button
+            type="button"
+            onClick={() => onChangeColor('#38BDF8')}
+            className="w-full py-1 px-2 rounded-md bg-sky-50 dark:bg-sky-950/40 border border-sky-300 dark:border-sky-800 text-sky-700 dark:text-sky-300 font-medium text-[11px] hover:bg-sky-100 dark:hover:bg-sky-900/50 transition-colors"
+          >
+            Usar Azul No-Foto clásico (#38BDF8)
+          </button>
+        )}
       </div>
 
-      {/* Lasso Selection Contextual Actions */}
-      {hasLassoSelection && (
+      {/* Active Selection Contextual Actions (Lasso / Magic Wand) */}
+      {(hasLassoSelection || hasMaskSelection) && (
         <div className="p-3 rounded-lg border border-blue-300 dark:border-blue-800 bg-blue-50/60 dark:bg-blue-950/30 space-y-2">
           <div className="flex items-center justify-between font-semibold text-neutral-900 dark:text-neutral-100">
             <span className="inline-flex items-center gap-1.5">
               <Scissors className="w-3.5 h-3.5 text-blue-600" />
-              <span>Selección de lazo activa</span>
+              <span>{hasMaskSelection ? 'Selección activa (Varita)' : 'Selección de lazo activa'}</span>
             </span>
             <button
               type="button"
-              onClick={onClearLassoSelection}
+              onClick={onClearAllSelection}
               className="text-neutral-500 hover:text-neutral-900 dark:hover:text-white"
             >
               Deseleccionar
@@ -164,19 +238,111 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
           <div className="grid grid-cols-2 gap-1.5">
             <button
               type="button"
-              onClick={onFillLasso}
+              onClick={onFillSelectionSolid}
               className="h-8 rounded-md bg-blue-600 text-white font-medium hover:bg-blue-700"
             >
-              Rellenar área
+              Rellenar color
             </button>
             <button
               type="button"
-              onClick={onClearLassoArea}
+              onClick={onFillSelectionScreentone}
+              className="h-8 rounded-md bg-indigo-600 text-white font-medium hover:bg-indigo-700"
+            >
+              Rellenar trama
+            </button>
+            <button
+              type="button"
+              onClick={onStartTransform}
+              className="h-8 rounded-md border border-blue-300 dark:border-blue-700 text-blue-700 dark:text-blue-300 hover:bg-blue-100/70 dark:hover:bg-blue-900/40 font-medium"
+            >
+              Transformar
+            </button>
+            <button
+              type="button"
+              onClick={onClearSelectionArea}
               className="h-8 rounded-md border border-red-300 dark:border-red-800 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 font-medium"
             >
               Borrar contenido
             </button>
           </div>
+          {hasMaskSelection && (
+            <button
+              type="button"
+              onClick={onInvertSelection}
+              className="w-full h-7 rounded-md border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 font-medium text-[11px]"
+            >
+              Invertir máscara de selección
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Transform Tool Contextual Controls */}
+      {(transformInfo?.active || tool === 'transform') && (
+        <div className="p-3 rounded-lg border border-indigo-300 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/30 space-y-2.5">
+          <div className="font-semibold text-neutral-900 dark:text-neutral-100">
+            Transformación libre
+          </div>
+          {transformInfo?.active ? (
+            <>
+              <div>
+                <div className="flex justify-between mb-1">
+                  <span>Escala</span>
+                  <span className="font-mono">{transformInfo.scalePct}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={20}
+                  max={300}
+                  value={transformInfo.scalePct}
+                  onChange={(e) =>
+                    onUpdateTransformControls({ scalePct: Number(e.target.value) })
+                  }
+                  className="w-full accent-indigo-600"
+                />
+              </div>
+              <div>
+                <div className="flex justify-between mb-1">
+                  <span>Rotación</span>
+                  <span className="font-mono">{transformInfo.angleDeg}°</span>
+                </div>
+                <input
+                  type="range"
+                  min={-180}
+                  max={180}
+                  value={transformInfo.angleDeg}
+                  onChange={(e) =>
+                    onUpdateTransformControls({ angleDeg: Number(e.target.value) })
+                  }
+                  className="w-full accent-indigo-600"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={onCommitTransform}
+                  className="h-8 rounded-md bg-indigo-600 text-white font-semibold hover:bg-indigo-700"
+                >
+                  Aplicar (Enter)
+                </button>
+                <button
+                  type="button"
+                  onClick={onCancelTransform}
+                  className="h-8 rounded-md border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 font-medium"
+                >
+                  Cancelar (Esc)
+                </button>
+              </div>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={onStartTransform}
+              className="w-full h-8 rounded-md bg-indigo-600 text-white font-semibold hover:bg-indigo-700"
+            >
+              Transformar capa / selección
+            </button>
+          )}
         </div>
       )}
 
@@ -200,14 +366,14 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
 
           <div>
             <label htmlFor="speech-text-input" className="block mb-1 text-neutral-600 dark:text-neutral-300">
-              Texto
+              Texto (multilínea con Enter)
             </label>
-            <input
+            <textarea
               id="speech-text-input"
-              type="text"
+              rows={3}
               value={selectedSpeech.text}
               onChange={(e) => onUpdateSpeech(selectedSpeech.id, { text: e.target.value })}
-              className="w-full h-8 px-2.5 rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-900 dark:text-neutral-100"
+              className="w-full px-2.5 py-1.5 rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-900 dark:text-neutral-100 resize-y"
             />
           </div>
 
@@ -304,6 +470,53 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
               />
             </div>
           </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <div className="flex justify-between mb-1">
+                <span>Ancho</span>
+                <span className="font-mono">{selectedSpeech.width}px</span>
+              </div>
+              <input
+                type="range"
+                min={80}
+                max={540}
+                value={selectedSpeech.width}
+                onChange={(e) =>
+                  onUpdateSpeech(selectedSpeech.id, { width: Number(e.target.value) })
+                }
+                className="w-full accent-blue-600"
+              />
+            </div>
+            <div>
+              <div className="flex justify-between mb-1">
+                <span>Alto</span>
+                <span className="font-mono">{selectedSpeech.height}px</span>
+              </div>
+              <input
+                type="range"
+                min={44}
+                max={400}
+                value={selectedSpeech.height}
+                onChange={(e) =>
+                  onUpdateSpeech(selectedSpeech.id, { height: Number(e.target.value) })
+                }
+                className="w-full accent-blue-600"
+              />
+            </div>
+          </div>
+
+          <label className="flex items-center justify-between cursor-pointer pt-0.5">
+            <span>Texto vertical (estilo manga)</span>
+            <input
+              type="checkbox"
+              checked={Boolean(selectedSpeech.vertical)}
+              onChange={(e) =>
+                onUpdateSpeech(selectedSpeech.id, { vertical: e.target.checked })
+              }
+              className="w-4 h-4 accent-blue-600 rounded"
+            />
+          </label>
         </div>
       )}
 
@@ -436,6 +649,29 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
             className="w-4 h-4 accent-blue-600 rounded"
           />
         </label>
+
+        {brush.pressureEnabled && (
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label htmlFor="pressure-gamma" className="text-neutral-600 dark:text-neutral-400">
+                Curva de presión ({brush.pressureGamma < 0.9 ? 'Suave' : brush.pressureGamma > 1.15 ? 'Firme' : 'Lineal'})
+              </label>
+              <span className="font-mono text-neutral-900 dark:text-neutral-100">
+                {brush.pressureGamma.toFixed(2)}
+              </span>
+            </div>
+            <input
+              id="pressure-gamma"
+              type="range"
+              min={0.45}
+              max={2.0}
+              step={0.05}
+              value={brush.pressureGamma}
+              onChange={(e) => onChangeBrush({ pressureGamma: Number(e.target.value) })}
+              className="w-full accent-blue-600"
+            />
+          </div>
+        )}
 
         <div className="pt-2 border-t border-neutral-200/70 dark:border-neutral-800 space-y-2">
           <label className="flex items-center justify-between gap-2 cursor-pointer">
@@ -572,12 +808,43 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
         </div>
       )}
 
-      {/* Contextual Fill Tool Controls */}
-      {tool === 'fill' && (
-        <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2">
+      {/* Contextual Fill & Magic Wand Tolerance Controls */}
+      {(tool === 'fill' || tool === 'wand') && (
+        <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
+          {tool === 'fill' && (
+            <div>
+              <span className="block font-semibold text-neutral-800 dark:text-neutral-200 mb-1">
+                Tipo de relleno
+              </span>
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={() => onChangeBrush({ fillMode: 'solid' })}
+                  className={`py-1.5 rounded-md border font-medium transition-colors ${
+                    brush.fillMode === 'solid'
+                      ? 'bg-blue-600 text-white border-blue-600'
+                      : 'border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300'
+                  }`}
+                >
+                  Color sólido
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeBrush({ fillMode: 'screentone' })}
+                  className={`py-1.5 rounded-md border font-medium transition-colors ${
+                    brush.fillMode === 'screentone'
+                      ? 'bg-blue-600 text-white border-blue-600'
+                      : 'border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300'
+                  }`}
+                >
+                  Trama (Screentone)
+                </button>
+              </div>
+            </div>
+          )}
           <div>
             <div className="flex justify-between mb-1">
-              <span>Tolerancia de relleno</span>
+              <span>{tool === 'wand' ? 'Tolerancia varita mágica' : 'Tolerancia de relleno'}</span>
               <span className="font-mono">{brush.fillTolerance}</span>
             </div>
             <input
@@ -607,7 +874,7 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
       )}
 
       {/* Screentone Controls */}
-      {tool === 'screentone' && (
+      {(tool === 'screentone' || (tool === 'fill' && brush.fillMode === 'screentone')) && (
         <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
           <div className="font-semibold text-neutral-800 dark:text-neutral-200">
             Trama (Screentone)
@@ -1112,6 +1379,23 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
             </button>
           ))}
         </div>
+        {colorFilter === 'bw' && (
+          <div className="pt-1">
+            <div className="flex justify-between mb-1">
+              <span>Umbral B/N Manga</span>
+              <span className="font-mono">{bwThreshold}</span>
+            </div>
+            <input
+              type="range"
+              aria-label="Umbral B/N Manga"
+              min={40}
+              max={220}
+              value={bwThreshold}
+              onChange={(e) => onChangeBwThreshold(Number(e.target.value))}
+              className="w-full accent-neutral-900 dark:accent-white"
+            />
+          </div>
+        )}
       </div>
 
       {/* Canvas Zoom, Flip & Rotation */}
@@ -1151,19 +1435,40 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
           </div>
         </div>
 
-        <div>
+        <div className="space-y-1.5">
           <div className="flex justify-between mb-1">
-            <span>Zoom</span>
+            <span>Zoom (hasta 3200%)</span>
             <span className="font-mono">{Math.round(zoom * 100)}%</span>
           </div>
           <input
             type="range"
-            min={25}
-            max={400}
+            aria-label="Zoom del lienzo"
+            min={10}
+            max={3200}
+            step={5}
             value={Math.round(zoom * 100)}
             onChange={(e) => onChangeZoom(Number(e.target.value) / 100)}
             className="w-full accent-blue-600"
           />
+          <div className="grid grid-cols-4 gap-1 pt-0.5">
+            {ZOOM_PRESETS.map((zp) => {
+              const isNear = Math.abs(zoom - zp.value) < 0.05;
+              return (
+                <button
+                  key={zp.label}
+                  type="button"
+                  onClick={() => onChangeZoom(zp.value)}
+                  className={`py-1 rounded border font-mono text-[10px] transition-colors ${
+                    isNear
+                      ? 'bg-blue-600 text-white border-blue-600'
+                      : 'border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                  }`}
+                >
+                  {zp.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <div>

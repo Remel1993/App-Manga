@@ -1,4 +1,4 @@
-import type { ColorFilterMode, PanelLayoutId, SpeedLineMode } from '../types/studio';
+import type { ColorFilterMode, PanelLayoutId, ScreentoneKind, SpeedLineMode } from '../types/studio';
 
 export interface PanelRect {
   x: number;
@@ -377,6 +377,86 @@ export function generateSpeedLines(
   }
 
   return lines;
+}
+
+/**
+ * Creates a tileable CanvasPattern for manga screentones.
+ */
+export function createScreentoneCanvasPattern(
+  ctx: CanvasRenderingContext2D,
+  color: string,
+  kind: ScreentoneKind,
+  densityRaw: number,
+  angleDeg: number
+): CanvasPattern | string {
+  const density = Math.max(4, Math.round(densityRaw));
+  const patCanvas = document.createElement('canvas');
+
+  if (kind === 'dots') {
+    patCanvas.width = density;
+    patCanvas.height = density;
+    const pctx = patCanvas.getContext('2d')!;
+    pctx.fillStyle = color;
+    pctx.beginPath();
+    pctx.arc(density / 2, density / 2, Math.max(1.1, density * 0.26), 0, Math.PI * 2);
+    pctx.fill();
+  } else if (kind === 'lines') {
+    patCanvas.width = density;
+    patCanvas.height = density;
+    const pctx = patCanvas.getContext('2d')!;
+    pctx.strokeStyle = color;
+    pctx.lineWidth = Math.max(1, density * 0.24);
+    pctx.beginPath();
+    pctx.moveTo(0, density / 2);
+    pctx.lineTo(density, density / 2);
+    pctx.stroke();
+  } else if (kind === 'crosshatch') {
+    const sz = Math.max(8, density * 1.4);
+    patCanvas.width = sz;
+    patCanvas.height = sz;
+    const pctx = patCanvas.getContext('2d')!;
+    pctx.strokeStyle = color;
+    pctx.lineWidth = Math.max(1, sz * 0.14);
+    pctx.beginPath();
+    pctx.moveTo(0, 0);
+    pctx.lineTo(sz, sz);
+    pctx.moveTo(sz, 0);
+    pctx.lineTo(0, sz);
+    pctx.stroke();
+  } else if (kind === 'noise') {
+    const sz = Math.max(24, density * 3);
+    patCanvas.width = sz;
+    patCanvas.height = sz;
+    const pctx = patCanvas.getContext('2d')!;
+    pctx.fillStyle = color;
+    const count = Math.max(18, Math.round((sz * sz) / (density * density * 0.6)));
+    for (let i = 0; i < count; i++) {
+      const hx = Math.sin(i * 17.13 + 3.7) * 43758.5453;
+      const hy = Math.sin(i * 91.7 + 11.3) * 24634.6345;
+      const fx = hx - Math.floor(hx);
+      const fy = hy - Math.floor(hy);
+      pctx.fillRect(fx * sz, fy * sz, Math.max(1.2, density * 0.18), Math.max(1.2, density * 0.18));
+    }
+  } else {
+    const gradHeight = 140;
+    patCanvas.width = density;
+    patCanvas.height = gradHeight;
+    const pctx = patCanvas.getContext('2d')!;
+    pctx.fillStyle = color;
+    for (let y = density / 2; y < gradHeight; y += density) {
+      const t = 1 - y / gradHeight;
+      const r = Math.max(0.4, density * 0.42 * t);
+      pctx.beginPath();
+      pctx.arc(density / 2, y, r, 0, Math.PI * 2);
+      pctx.fill();
+    }
+  }
+
+  const pattern = ctx.createPattern(patCanvas, 'repeat');
+  if (pattern && angleDeg !== 0 && typeof DOMMatrix !== 'undefined') {
+    pattern.setTransform(new DOMMatrix().rotate(angleDeg));
+  }
+  return pattern ?? color;
 }
 
 /**
