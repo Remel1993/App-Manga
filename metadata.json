@@ -1,0 +1,6 @@
+{
+  "name": "TintaStudio",
+  "description": "Estudio digital de dibujo y manga con soporte táctil, presión de lápiz, capas, tramas y guías didácticas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
