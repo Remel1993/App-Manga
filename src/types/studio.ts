@@ -164,11 +164,21 @@ export interface TracingConfig {
   extractedPalette?: string[];
 }
 
+export interface OverlayGuideTransform {
+  x: number;
+  y: number;
+  scale: number;
+  rotationDeg: number;
+  locked: boolean;
+}
+
 export interface PerspectiveState {
   vp1: { x: number; y: number };
   vp2: { x: number; y: number };
   vp3: { x: number; y: number };
   rulerAngle: number; // degrees
+  rulerOrigin?: { x: number; y: number };
+  symmetryCenter?: { x: number; y: number };
   gridSize: number; // px
   radialAxes: number; // 4 to 16
   snapToGuide: boolean;

@@ -10,8 +10,10 @@ import {
   Plus,
   Redo2,
   SlidersHorizontal,
+  Spline,
   Sun,
   Undo2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -21,8 +23,10 @@ import { ExportModal } from './components/ExportModal';
 import { LayersPanel } from './components/LayersPanel';
 import { PagesPanel } from './components/PagesPanel';
 import { PropertiesPanel } from './components/PropertiesPanel';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { SubViewWindow } from './components/SubViewWindow';
 import { Toolbar } from './components/Toolbar';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
 import type {
   BrushSettings,
   ColorFilterMode,
@@ -33,6 +37,7 @@ import type {
   LayerMeta,
   MangaPageData,
   MannequinJoints,
+  OverlayGuideTransform,
   PanelLayoutId,
   PerspectiveState,
   ProportionGuideType,
@@ -43,9 +48,11 @@ import type {
   TracingConfig,
   TransformControlInfo,
 } from './types/studio';
-import { createMannequinInCanvas } from './utils/didacticData';
+import { createMannequinInCanvas, scaleMannequin } from './utils/didacticData';
 import {
+  blendRgbaPixelSourceOver,
   extractDominantColors,
+  getToolDefaultBrushPatch,
   hexToRgba,
   isPointInPolygon,
 } from './utils/drawingMath';
@@ -70,8 +77,8 @@ import {
   saveProjectToBrowser,
 } from './utils/storage';
 
-const DEFAULT_WIDTH = 900;
-const DEFAULT_HEIGHT = 1100;
+const DEFAULT_WIDTH = 1600;
+const DEFAULT_HEIGHT = 2000;
 
 function createOffscreenCanvas(w: number, h: number): HTMLCanvasElement {
   const c = document.createElement('canvas');
@@ -142,9 +149,8 @@ export default function App() {
   const [theme, setTheme] = useState<StudioTheme>(initialPrefs.current.theme);
   const [mode, setMode] = useState<StudioMode>(initialPrefs.current.mode);
   const [leftHanded, setLeftHanded] = useState<boolean>(initialPrefs.current.leftHanded);
-  const [tool, setTool] = useState<ToolId>(
-    initialPrefs.current.mode === 'manga' ? 'gpen' : 'brush'
-  );
+  const initialTool: ToolId = initialPrefs.current.mode === 'manga' ? 'gpen' : 'brush';
+  const [tool, setTool] = useState<ToolId>(initialTool);
   const [color, setColor] = useState<string>(initialPrefs.current.color);
   const [colorHistory, setColorHistory] = useState<string[]>(initialPrefs.current.colorHistory);
   const [favoriteColors, setFavoriteColors] = useState<string[]>(
@@ -191,10 +197,10 @@ export default function App() {
   ]);
   const [activePageId, setActivePageId] = useState<string>('page-1');
 
-  const [brush, setBrush] = useState<BrushSettings>({
-    size: 8,
+  const [brush, setBrush] = useState<BrushSettings>(() => ({
+    size: 10,
     opacity: 1,
-    smoothing: 0.35,
+    smoothing: 0,
     stabilizerRope: 0,
     pressureEnabled: true,
     pressureGamma: 1,
@@ -219,15 +225,28 @@ export default function App() {
     speedLineGap: 34,
     speedLineTaper: true,
     panelThickness: 5,
-  });
+    ...(getToolDefaultBrushPatch(initialTool) ?? {}),
+  }));
 
   const [colorFilter, setColorFilter] = useState<ColorFilterMode>('color');
   const [bwThreshold, setBwThreshold] = useState<number>(138);
   const [transparentPng, setTransparentPng] = useState<boolean>(false);
-  const [zoom, setZoom] = useState<number>(0.72);
+  const [zoom, setZoom] = useState<number>(0.45);
+  const zoomRef = useRef<number>(zoom);
+  zoomRef.current = zoom;
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [rotationDeg, setRotationDeg] = useState<number>(0);
   const [flippedH, setFlippedH] = useState<boolean>(false);
+
+  const handleZoomAnchoredAtCenter = useCallback((nextZoomRaw: number) => {
+    const clamped = Math.max(0.1, Math.min(32, Number(nextZoomRaw.toFixed(3))));
+    const prevZoom = zoomRef.current;
+    if (prevZoom > 0 && clamped !== prevZoom) {
+      const ratio = clamped / prevZoom;
+      setPan((p) => ({ x: p.x * ratio, y: p.y * ratio }));
+    }
+    setZoom(clamped);
+  }, []);
 
   // Guides & Perspective
   const [guideType, setGuideType] = useState<GuideType>('none');
@@ -239,15 +258,92 @@ export default function App() {
     rulerAngle: 0,
     gridSize: 40,
     radialAxes: 8,
-    snapToGuide: true,
+    snapToGuide: false,
   });
 
   // Didactic & Manga Overlays
   const [proportionGuide, setProportionGuide] = useState<ProportionGuideType>('none');
   const [proportionOpacity, setProportionOpacity] = useState(0.65);
+  const [proportionTransform, setProportionTransform] = useState<OverlayGuideTransform>({
+    x: DEFAULT_WIDTH * 0.5,
+    y: DEFAULT_HEIGHT * 0.5,
+    scale: 1.5,
+    rotationDeg: 0,
+    locked: false,
+  });
   const [exerciseId, setExerciseId] = useState<ExerciseId>('none');
+  const [exerciseTransform, setExerciseTransform] = useState<OverlayGuideTransform>({
+    x: DEFAULT_WIDTH * 0.5,
+    y: DEFAULT_HEIGHT * 0.5,
+    scale: 1.35,
+    rotationDeg: 0,
+    locked: false,
+  });
+
+  const handleSelectProportionGuide = useCallback(
+    (next: ProportionGuideType) => {
+      if (next !== 'none' && (proportionGuide === 'none' || proportionGuide !== next)) {
+        const isFace = next === 'face-front' || next === 'face-34';
+        const fitScale = isFace
+          ? Math.max(0.8, Number(((canvasSize.width / 1600) * 1.65).toFixed(2)))
+          : Math.max(0.7, Number(((canvasSize.height / 2000) * 1.45).toFixed(2)));
+        setProportionTransform((t) => ({
+          ...t,
+          x: proportionGuide === 'none' ? canvasSize.width * 0.5 : t.x,
+          y: proportionGuide === 'none' ? canvasSize.height * 0.5 : t.y,
+          scale: fitScale,
+          rotationDeg: proportionGuide === 'none' ? 0 : t.rotationDeg,
+          locked: false,
+        }));
+      }
+      setProportionGuide(next);
+    },
+    [proportionGuide, canvasSize.width, canvasSize.height]
+  );
+
+  const handleResetProportionTransform = useCallback(() => {
+    const isFace = proportionGuide === 'face-front' || proportionGuide === 'face-34';
+    setProportionTransform({
+      x: canvasSize.width * 0.5,
+      y: canvasSize.height * 0.5,
+      scale: isFace
+        ? Math.max(0.8, Number(((canvasSize.width / 1600) * 1.65).toFixed(2)))
+        : Math.max(0.7, Number(((canvasSize.height / 2000) * 1.45).toFixed(2))),
+      rotationDeg: 0,
+      locked: false,
+    });
+  }, [proportionGuide, canvasSize.width, canvasSize.height]);
+
+  const handleSelectExercise = useCallback(
+    (next: ExerciseId) => {
+      if (next !== 'none' && exerciseId === 'none') {
+        setExerciseTransform({
+          x: canvasSize.width * 0.5,
+          y: canvasSize.height * 0.5,
+          scale: Math.max(0.75, Number(((canvasSize.width / 1600) * 1.4).toFixed(2))),
+          rotationDeg: 0,
+          locked: false,
+        });
+      } else if (next !== 'none') {
+        setExerciseTransform((t) => ({ ...t, locked: false }));
+      }
+      setExerciseId(next);
+    },
+    [exerciseId, canvasSize.width, canvasSize.height]
+  );
+
+  const handleResetExerciseTransform = useCallback(() => {
+    setExerciseTransform({
+      x: canvasSize.width * 0.5,
+      y: canvasSize.height * 0.5,
+      scale: Math.max(0.75, Number(((canvasSize.width / 1600) * 1.4).toFixed(2))),
+      rotationDeg: 0,
+      locked: false,
+    });
+  }, [canvasSize.width, canvasSize.height]);
   const [showMannequin, setShowMannequin] = useState(false);
   const [mannequinOpacity, setMannequinOpacity] = useState(0.8);
+  const [mannequinLocked, setMannequinLocked] = useState(false);
   const [mannequin, setMannequin] = useState<MannequinJoints>(() =>
     createMannequinInCanvas('standing', DEFAULT_WIDTH, DEFAULT_HEIGHT)
   );
@@ -285,7 +381,28 @@ export default function App() {
   const [mobileSheet, setMobileSheet] = useState<'none' | 'tools' | 'properties' | 'layers' | 'pages'>('none');
   const [didacticOpen, setDidacticOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [stabilizerMenuOpen, setStabilizerMenuOpen] = useState(false);
+  const stabilizerMenuRef = useRef<HTMLDivElement>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const isOnline = useOnlineStatus();
+
+  useEffect(() => {
+    if (!stabilizerMenuOpen) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (stabilizerMenuRef.current && !stabilizerMenuRef.current.contains(ev.target as Node)) {
+        setStabilizerMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setStabilizerMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [stabilizerMenuOpen]);
 
   // Unlimited Undo/Redo Stack (cached per page)
   const historyRef = useRef<HistoryEntry[]>([]);
@@ -294,6 +411,7 @@ export default function App() {
   const [historyMeta, setHistoryMeta] = useState({ canUndo: false, canRedo: false, count: 0 });
   const isHydratedRef = useRef(false);
   const exportJsonShortcutRef = useRef<() => void>(() => {});
+  const selectToolShortcutRef = useRef<(t: ToolId) => void>(() => {});
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -473,14 +591,14 @@ export default function App() {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       const k = e.key.toLowerCase();
-      if (k === 'b') setTool('brush');
-      else if (k === 'p') setTool('pencil');
-      else if (k === 'e') setTool('eraser');
-      else if (k === 'g') setTool('fill');
-      else if (k === 'i') setTool('eyedropper');
-      else if (k === 'l') setTool('lasso');
-      else if (k === 'w') setTool('wand');
-      else if (k === 't') setTool('transform');
+      if (k === 'b') selectToolShortcutRef.current('brush');
+      else if (k === 'p') selectToolShortcutRef.current('pencil');
+      else if (k === 'e') selectToolShortcutRef.current('eraser');
+      else if (k === 'g') selectToolShortcutRef.current('fill');
+      else if (k === 'i') selectToolShortcutRef.current('eyedropper');
+      else if (k === 'l') selectToolShortcutRef.current('lasso');
+      else if (k === 'w') selectToolShortcutRef.current('wand');
+      else if (k === 't') selectToolShortcutRef.current('transform');
       else if (k === 'f') setFlippedH((v) => !v);
       else if (k === 'r') {
         const delta = e.shiftKey ? -15 : 15;
@@ -964,16 +1082,21 @@ export default function App() {
       ) {
         setColor('#111827');
       }
+      const defaults = getToolDefaultBrushPatch(nextTool);
+      if (defaults) {
+        setBrush((b) => ({ ...b, ...defaults }));
+      }
       setTool(nextTool);
     },
     [tool, color]
   );
+  selectToolShortcutRef.current = handleSelectTool;
 
   // Mode Switching
   const handleModeChange = (nextMode: StudioMode) => {
     setMode(nextMode);
     if (nextMode === 'manga' && ['pencil', 'brush', 'watercolor'].includes(tool)) {
-      setTool('gpen');
+      handleSelectTool('gpen');
     } else if (
       nextMode === 'conventional' &&
       [
@@ -989,7 +1112,7 @@ export default function App() {
         'screentone',
       ].includes(tool)
     ) {
-      setTool('brush');
+      handleSelectTool('brush');
     }
   };
 
@@ -1013,7 +1136,29 @@ export default function App() {
   };
 
   const handleDeleteLayer = (id: string) => {
-    if (layers.length <= 1) return;
+    transformApiRef.current?.cancelTransform();
+    if (layers.length <= 1) {
+      const only = layers[0];
+      if (!only) return;
+      if (only.locked) {
+        showToast('Desbloquea la capa para borrar su contenido.');
+        return;
+      }
+      const c = layerCanvasesRef.current.get(only.id);
+      const ctx = c?.getContext('2d', { willReadFrequently: true });
+      if (c && ctx) {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, c.width, c.height);
+        ctx.restore();
+      } else {
+        layerCanvasesRef.current.set(only.id, createOffscreenCanvas(canvasSize.width, canvasSize.height));
+      }
+      setRenderTick((t) => t + 1);
+      commitHistory('Limpiar capa', undefined, undefined, undefined, only.id);
+      showToast(`Contenido de "${only.name}" borrado.`);
+      return;
+    }
     const idx = layers.findIndex((l) => l.id === id);
     const nextLayers = layers.filter((l) => l.id !== id);
     layerCanvasesRef.current.delete(id);
@@ -1097,14 +1242,24 @@ export default function App() {
 
   const handleClearLayer = (id: string) => {
     const layer = layers.find((l) => l.id === id);
-    if (!layer || layer.locked) {
+    if (!layer) return;
+    if (layer.locked) {
       showToast('Desbloquea la capa para limpiarla.');
       return;
     }
+    transformApiRef.current?.cancelTransform();
     const c = layerCanvasesRef.current.get(id);
-    c?.getContext('2d')?.clearRect(0, 0, canvasSize.width, canvasSize.height);
+    const ctx = c?.getContext('2d', { willReadFrequently: true });
+    if (c && ctx) {
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, c.width, c.height);
+      ctx.restore();
+    } else {
+      layerCanvasesRef.current.set(id, createOffscreenCanvas(canvasSize.width, canvasSize.height));
+    }
     setRenderTick((t) => t + 1);
-    commitHistory('Limpiar capa');
+    commitHistory('Limpiar capa', undefined, undefined, undefined, id);
     showToast(`Capa "${layer.name}" limpiada.`);
   };
 
@@ -1180,17 +1335,13 @@ export default function App() {
 
     const img = ctx.getImageData(0, 0, c.width, c.height);
     const [fr, fg, fb, fa] = hexToRgba(color, Math.round(brush.opacity * 255));
+    const alphaLock = Boolean(layer.alphaLock);
     for (let y = 0; y < c.height; y++) {
       for (let x = 0; x < c.width; x++) {
         const idx = y * c.width + x;
         if (bounds.hasMask && selectionMask![idx] !== 1) continue;
         if (bounds.hasLasso && !isPointInPolygon(x, y, lassoPolygon)) continue;
-        const i = idx * 4;
-        if (layer.alphaLock && img.data[i + 3] === 0) continue;
-        img.data[i] = fr;
-        img.data[i + 1] = fg;
-        img.data[i + 2] = fb;
-        img.data[i + 3] = layer.alphaLock ? img.data[i + 3] : fa;
+        blendRgbaPixelSourceOver(img.data, idx * 4, fr, fg, fb, fa, alphaLock);
       }
     }
     ctx.putImageData(img, 0, 0);
@@ -1938,11 +2089,27 @@ export default function App() {
     setLassoPolygon([]);
     setSelectionMask(null);
     setMannequin(createMannequinInCanvas('standing', w, h));
+    setProportionTransform({
+      x: w * 0.5,
+      y: h * 0.5,
+      scale: Math.max(0.8, Number(((w / 1600) * 1.65).toFixed(2))),
+      rotationDeg: 0,
+      locked: false,
+    });
+    setExerciseTransform({
+      x: w * 0.5,
+      y: h * 0.5,
+      scale: Math.max(0.75, Number(((w / 1600) * 1.4).toFixed(2))),
+      rotationDeg: 0,
+      locked: false,
+    });
     setPerspective((p) => ({
       ...p,
       vp1: { x: w * 0.5, y: h * 0.42 },
       vp2: { x: w * 0.85, y: h * 0.42 },
       vp3: { x: w * 0.5, y: h * 0.92 },
+      rulerOrigin: undefined,
+      symmetryCenter: undefined,
     }));
     setPan({ x: 0, y: 0 });
     setRotationDeg(0);
@@ -1992,20 +2159,29 @@ export default function App() {
       : 'bg-white dark:bg-neutral-950 border-neutral-200 dark:border-neutral-800';
 
   const selectedSpeech = speechItems.find((s) => s.id === selectedSpeechId) ?? null;
+  const displayPages = pages.map((pg) =>
+    pg.id === activePageId ? { ...pg, layers, speechItems } : pg
+  );
 
   return (
     <div
       data-mode={mode}
       data-tool={tool}
       data-theme={theme}
-      className={`h-dvh w-screen flex flex-col overflow-hidden ${themeBgShell}`}
+      onContextMenu={(e) => {
+        const tag = (e.target as HTMLElement)?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+          e.preventDefault();
+        }
+      }}
+      className={`h-dvh w-screen flex flex-col overflow-hidden select-none ${themeBgShell}`}
     >
       {/* Top Bar */}
       <header
-        className={`h-12 shrink-0 px-3 md:px-4 border-b flex items-center justify-between gap-2 z-30 ${themePanelSurface}`}
+        className={`h-12 shrink-0 px-2 sm:px-3 md:px-4 border-b flex items-center justify-between gap-1.5 sm:gap-2 z-30 ${themePanelSurface}`}
       >
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="font-display font-extrabold text-base tracking-tight whitespace-nowrap shrink-0">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <span className="font-display font-extrabold text-sm sm:text-base tracking-tight whitespace-nowrap shrink-0">
             TintaStudio
           </span>
 
@@ -2067,9 +2243,10 @@ export default function App() {
             onClick={handleUndo}
             aria-label="Deshacer"
             title="Deshacer (Ctrl+Z)"
-            className="w-9 h-9 rounded-lg flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-35 transition-colors"
+            className="h-8 sm:h-9 px-2 sm:px-2.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50/80 dark:bg-neutral-900 flex items-center gap-1.5 text-xs font-semibold hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 transition-colors shrink-0"
           >
-            <Undo2 className="w-4 h-4" />
+            <Undo2 className="w-4 h-4 shrink-0" />
+            <span className="hidden xl:inline">Deshacer</span>
           </button>
           <button
             type="button"
@@ -2077,15 +2254,152 @@ export default function App() {
             onClick={handleRedo}
             aria-label="Rehacer"
             title="Rehacer (Ctrl+Shift+Z)"
-            className="w-9 h-9 rounded-lg flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-35 transition-colors"
+            className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50/80 dark:bg-neutral-900 flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 transition-colors shrink-0"
           >
             <Redo2 className="w-4 h-4" />
           </button>
 
+          {/* Quick Stroke Stabilizer Toggle & Popover */}
+          <div ref={stabilizerMenuRef} className="relative ml-0.5 sm:ml-1">
+            <button
+              type="button"
+              onClick={() => setStabilizerMenuOpen((v) => !v)}
+              aria-label="Estabilizador de trazo"
+              aria-expanded={stabilizerMenuOpen}
+              title="Estabilizador de trazo"
+              className={`h-8 sm:h-9 px-2 sm:px-2.5 rounded-lg flex items-center gap-1.5 text-xs font-semibold border transition-colors whitespace-nowrap ${
+                brush.smoothing > 0.25 || brush.stabilizerRope > 0
+                  ? 'bg-blue-600 text-white border-blue-600'
+                  : brush.smoothing > 0
+                  ? 'border-blue-300 dark:border-blue-800 bg-blue-50/80 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300'
+                  : 'border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+              }`}
+            >
+              <Spline className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Estabilizador</span>
+              {(brush.stabilizerRope > 0 || brush.smoothing > 0) && (
+                <span className="font-mono text-[10px] opacity-90">
+                  {brush.stabilizerRope > 0 ? `${brush.stabilizerRope}px` : `${Math.round(brush.smoothing * 100)}%`}
+                </span>
+              )}
+            </button>
+
+            {stabilizerMenuOpen && (
+              <div
+                role="dialog"
+                aria-label="Opciones rápidas de estabilizador"
+                className={`fixed left-3 right-3 top-14 mx-auto max-w-[320px] sm:inset-auto sm:mx-0 sm:absolute sm:left-1/2 sm:-translate-x-1/2 sm:top-full sm:mt-2 sm:w-72 rounded-2xl border p-3.5 shadow-2xl ring-1 ring-black/5 dark:ring-white/10 z-50 space-y-3 text-xs ${
+                  theme === 'neutral'
+                    ? 'bg-zinc-100 border-zinc-400 text-zinc-900'
+                    : 'bg-white dark:bg-neutral-900 border-neutral-200 dark:border-neutral-700 text-neutral-900 dark:text-neutral-100'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 pb-2 border-b border-neutral-200 dark:border-neutral-800">
+                  <span className="inline-flex items-center gap-1.5 font-display font-bold text-sm">
+                    <Spline className="w-4 h-4 text-blue-600" />
+                    Estabilizador de trazo
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBrush((b) => ({ ...b, smoothing: 0, stabilizerRope: 0 }));
+                      }}
+                      className="px-2 py-1 rounded-md text-[11px] font-medium bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-700"
+                    >
+                      Desactivar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStabilizerMenuOpen(false)}
+                      aria-label="Cerrar estabilizador"
+                      className="w-7 h-7 rounded-md flex items-center justify-center text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  {[
+                    { label: 'Suave', desc: '22%', smoothing: 0.22, rope: 0 },
+                    { label: 'Medio', desc: '45%', smoothing: 0.45, rope: 0 },
+                    { label: 'Alto', desc: '5 px', smoothing: 0.65, rope: 5 },
+                    { label: 'Cuerda', desc: '12 px', smoothing: 0.78, rope: 12 },
+                  ].map((preset) => {
+                    const isActive =
+                      Math.abs(brush.smoothing - preset.smoothing) < 0.06 &&
+                      Math.abs(brush.stabilizerRope - preset.rope) <= 1;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => {
+                          setBrush((b) => ({
+                            ...b,
+                            smoothing: preset.smoothing,
+                            stabilizerRope: preset.rope,
+                          }));
+                        }}
+                        className={`flex items-center justify-between px-2.5 py-2 rounded-lg border font-medium transition-colors ${
+                          isActive
+                            ? 'bg-blue-600 text-white border-blue-600'
+                            : 'border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                        }`}
+                      >
+                        <span>{preset.label}</span>
+                        <span className="font-mono text-[10px] opacity-80">{preset.desc}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="space-y-2.5 pt-1">
+                  <div>
+                    <div className="flex justify-between mb-1">
+                      <span className="text-neutral-600 dark:text-neutral-400">Suavizado</span>
+                      <span className="font-mono font-semibold">{Math.round(brush.smoothing * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={95}
+                      value={Math.round(brush.smoothing * 100)}
+                      onChange={(e) =>
+                        setBrush((b) => ({ ...b, smoothing: Number(e.target.value) / 100 }))
+                      }
+                      className="w-full accent-blue-600"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between mb-1">
+                      <span className="text-neutral-600 dark:text-neutral-400">Cuerda de arrastre</span>
+                      <span className="font-mono font-semibold">{brush.stabilizerRope} px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={28}
+                      value={brush.stabilizerRope}
+                      onChange={(e) =>
+                        setBrush((b) => ({ ...b, stabilizerRope: Number(e.target.value) }))
+                      }
+                      className="w-full accent-blue-600"
+                    />
+                    <p className="mt-1 text-[10px] leading-snug text-neutral-500 dark:text-neutral-400">
+                      La cuerda de arrastre dibuja detrás del puntero para suavizar curvas; déjala en 0 px para trazo directo.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="hidden lg:flex items-center gap-1 ml-2 pl-2 border-l border-neutral-200 dark:border-neutral-800">
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.max(0.1, Number((z / 1.25).toFixed(3))))}
+              onClick={() => handleZoomAnchoredAtCenter(zoom / 1.25)}
               aria-label="Alejar zoom"
               className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800"
             >
@@ -2096,7 +2410,7 @@ export default function App() {
             </span>
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.min(32, Number((z * 1.25).toFixed(3))))}
+              onClick={() => handleZoomAnchoredAtCenter(zoom * 1.25)}
               aria-label="Acercar zoom"
               className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800"
             >
@@ -2105,7 +2419,7 @@ export default function App() {
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
           <button
             type="button"
             onClick={cycleTheme}
@@ -2117,7 +2431,7 @@ export default function App() {
                 : 'Activar modo claro'
             }
             title={`Tema actual: ${theme === 'light' ? 'Claro' : theme === 'neutral' ? 'Neutro' : 'Oscuro'}`}
-            className="w-9 h-9 rounded-lg flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
+            className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
           >
             {theme === 'light' ? (
               <Contrast className="w-4 h-4" />
@@ -2141,10 +2455,12 @@ export default function App() {
             <span>Academia</span>
           </button>
 
+          <PWAInstallButton />
+
           <button
             type="button"
             onClick={() => setExportOpen(true)}
-            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 h-8 sm:h-9 px-2.5 sm:px-3 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Archivo</span>
@@ -2167,22 +2483,32 @@ export default function App() {
           onClose={() => setDidacticOpen(false)}
           proportionGuide={proportionGuide}
           proportionOpacity={proportionOpacity}
-          onChangeProportionGuide={setProportionGuide}
+          proportionTransform={proportionTransform}
+          onChangeProportionGuide={handleSelectProportionGuide}
           onChangeProportionOpacity={setProportionOpacity}
+          onUpdateProportionTransform={setProportionTransform}
+          onResetProportionTransform={handleResetProportionTransform}
           showMannequin={showMannequin}
           mannequinOpacity={mannequinOpacity}
+          mannequinLocked={mannequinLocked}
           onToggleMannequin={setShowMannequin}
+          onToggleMannequinLock={() => setMannequinLocked((v) => !v)}
           onChangeMannequinOpacity={setMannequinOpacity}
-          onApplyMannequinPose={(poseKey) =>
-            setMannequin(createMannequinInCanvas(poseKey, canvasSize.width, canvasSize.height))
-          }
+          onScaleMannequin={(factor) => setMannequin((m) => scaleMannequin(m, factor))}
+          onApplyMannequinPose={(poseKey) => {
+            setMannequinLocked(false);
+            setMannequin(createMannequinInCanvas(poseKey, canvasSize.width, canvasSize.height));
+          }}
           exerciseId={exerciseId}
-          onChangeExercise={setExerciseId}
+          exerciseTransform={exerciseTransform}
+          onChangeExercise={handleSelectExercise}
+          onUpdateExerciseTransform={setExerciseTransform}
+          onResetExerciseTransform={handleResetExerciseTransform}
           tracing={tracing}
           onUpdateTracing={(patch) => setTracing((prev) => ({ ...prev, ...patch }))}
           onUploadTracingImage={handleUploadTracingImage}
           onPickColor={handleSelectColor}
-          onSelectToolByName={setTool}
+          onSelectToolByName={handleSelectTool}
           challengeProgress={challengeProgress}
           onToggleChallengeComplete={handleToggleChallengeComplete}
         />
@@ -2210,18 +2536,44 @@ export default function App() {
           onCommitHistory={(lbl) => commitHistory(lbl, undefined, undefined, undefined, activeLayerId)}
           onUndoGesture={handleUndo}
           onRedoGesture={handleRedo}
+          canUndo={historyMeta.canUndo}
+          canRedo={historyMeta.canRedo}
+          leftHanded={leftHanded}
           guideType={guideType}
           perspective={perspective}
           onUpdatePerspective={setPerspective}
           showPrintGuides={showPrintGuides}
           proportionGuide={proportionGuide}
           proportionOpacity={proportionOpacity}
+          proportionTransform={proportionTransform}
+          onUpdateProportionTransform={setProportionTransform}
+          onToggleProportionLock={() =>
+            setProportionTransform((t) => ({ ...t, locked: !t.locked }))
+          }
           exerciseId={exerciseId}
+          exerciseTransform={exerciseTransform}
+          onUpdateExerciseTransform={setExerciseTransform}
+          onToggleExerciseLock={() =>
+            setExerciseTransform((t) => ({ ...t, locked: !t.locked }))
+          }
           tracing={tracing}
           showMannequin={showMannequin}
           mannequin={mannequin}
           mannequinOpacity={mannequinOpacity}
+          mannequinLocked={mannequinLocked}
           onUpdateMannequin={setMannequin}
+          onToggleMannequinLock={() => setMannequinLocked((v) => !v)}
+          onCloseMannequin={() => setShowMannequin(false)}
+          onClearGuide={() => setGuideType('none')}
+          onToggleSnapToGuide={() =>
+            setPerspective((p) => ({ ...p, snapToGuide: !p.snapToGuide }))
+          }
+          onClearProportionGuide={() => setProportionGuide('none')}
+          onClearExercise={() => setExerciseId('none')}
+          onClearPrintGuides={() => setShowPrintGuides(false)}
+          onHideTracing={() => setTracing((t) => ({ ...t, visible: false }))}
+          onClearSelection={handleClearAllSelection}
+          onResetRotation={() => setRotationDeg(0)}
           speechItems={speechItems}
           selectedSpeechId={selectedSpeechId}
           onSelectSpeech={setSelectedSpeechId}
@@ -2304,7 +2656,7 @@ export default function App() {
                 zoom={zoom}
                 rotationDeg={rotationDeg}
                 flippedH={flippedH}
-                onChangeZoom={setZoom}
+                onChangeZoom={handleZoomAnchoredAtCenter}
                 onChangeRotation={setRotationDeg}
                 onToggleFlipH={() => setFlippedH((v) => !v)}
                 onFitView={handleFitView}
@@ -2356,7 +2708,7 @@ export default function App() {
             )}
             {rightTab === 'pages' && (
               <PagesPanel
-                pages={pages}
+                pages={displayPages}
                 activePageId={activePageId}
                 onSelectPage={handleSelectPage}
                 onAddPage={handleAddPage}
@@ -2509,7 +2861,7 @@ export default function App() {
                 zoom={zoom}
                 rotationDeg={rotationDeg}
                 flippedH={flippedH}
-                onChangeZoom={setZoom}
+                onChangeZoom={handleZoomAnchoredAtCenter}
                 onChangeRotation={setRotationDeg}
                 onToggleFlipH={() => setFlippedH((v) => !v)}
                 onFitView={handleFitView}
@@ -2561,7 +2913,7 @@ export default function App() {
             )}
             {mobileSheet === 'pages' && (
               <PagesPanel
-                pages={pages}
+                pages={displayPages}
                 activePageId={activePageId}
                 onSelectPage={handleSelectPage}
                 onAddPage={handleAddPage}
@@ -2606,6 +2958,17 @@ export default function App() {
         onImportImageLayer={handleImportImageLayer}
         onNewCanvas={handleNewCanvas}
       />
+
+      {/* Offline Mode Indicator */}
+      {!isOnline && (
+        <div
+          role="status"
+          className="fixed bottom-16 md:bottom-4 left-4 z-50 flex items-center gap-2 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white shadow-lg pointer-events-none"
+        >
+          <span className="h-2 w-2 rounded-full bg-white animate-pulse" />
+          <span>Modo sin conexión — Guardado local activo</span>
+        </div>
+      )}
 
       {/* Feedback Toast */}
       {toastMsg && (

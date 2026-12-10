@@ -8,6 +8,7 @@ import {
   RotateCcw,
   Scissors,
   Sparkles,
+  Spline,
   Star,
   Trash2,
 } from 'lucide-react';
@@ -28,6 +29,7 @@ import type {
   TransformControlInfo,
 } from '../types/studio';
 import { STUDIO_TOOLS } from './Toolbar';
+import { getToolDefaultBrushPatch } from '../utils/drawingMath';
 
 const PRESET_PALETTE = [
   '#111827', '#374151', '#6B7280', '#9CA3AF', '#FFFFFF',
@@ -74,10 +76,73 @@ const MANGAKA_TOOL_TIPS: Partial<Record<ToolId, string>> = {
   smudge:
     'Difumina y mezcla los pigmentos existentes en la capa activa con suavidad orgánica.',
   wand:
-    'Varita mágica: haz clic o toca un área cerrada para seleccionarla automáticamente y pintar o rellenar dentro.',
+    'Varita mágica: toca un área cerrada para seleccionarla automáticamente y pintar o rellenar dentro.',
+  lasso:
+    'Dibuja un contorno a mano alzada sobre el lienzo para aislar un área y rellenarla, borrarla o transformarla.',
+  eyedropper:
+    'Toca cualquier punto del lienzo para capturar su color exacto como color activo.',
+  pan:
+    'Arrastra para desplazar la vista del lienzo sin riesgo de dibujar accidentalmente.',
   transform:
     'Mueve, escala y rota la selección activa o todo el contenido de la capa actual.',
+  speechBubble:
+    'Toca en el lienzo para colocar un globo de diálogo editable o selecciona uno existente para moverlo.',
+  onomatopoeia:
+    'Toca en el lienzo para añadir una onomatopeya de manga editable o selecciona una existente.',
+  curve:
+    'Arrastra entre el punto inicial y final, luego desliza y toca para definir la curvatura.',
 };
+
+const PAINT_OR_ERASE_TOOLS: ToolId[] = [
+  'pencil',
+  'bluepencil',
+  'mechpencil',
+  'brush',
+  'watercolor',
+  'marker',
+  'airbrush',
+  'calligraphy',
+  'eraser',
+  'smudge',
+  'gpen',
+  'marupen',
+  'kabura',
+  'schoolpen',
+  'fudepen',
+  'millipen',
+  'whiteink',
+];
+
+const TAPERABLE_PROP_TOOLS: ToolId[] = [
+  'brush',
+  'marker',
+  'calligraphy',
+  'gpen',
+  'marupen',
+  'kabura',
+  'schoolpen',
+  'fudepen',
+  'whiteink',
+];
+
+const SHAPE_TOOLS: ToolId[] = ['line', 'rect', 'circle', 'polygon', 'curve'];
+
+const STROKE_PATTERN_TOOLS: ToolId[] = [
+  'pencil',
+  'bluepencil',
+  'mechpencil',
+  'brush',
+  'marker',
+  'calligraphy',
+  'gpen',
+  'marupen',
+  'kabura',
+  'schoolpen',
+  'fudepen',
+  'millipen',
+  'whiteink',
+  ...SHAPE_TOOLS,
+];
 
 const ZOOM_PRESETS = [
   { label: '50%', value: 0.5 },
@@ -191,6 +256,22 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
   const activeToolLabel = STUDIO_TOOLS.find((t) => t.id === tool)?.label ?? 'Herramienta';
   const isFav = favoriteColors.includes(color.toUpperCase());
   const isShapeWithFill = tool === 'rect' || tool === 'circle' || tool === 'polygon';
+  const isPaintOrErase = PAINT_OR_ERASE_TOOLS.includes(tool);
+  const isShapeTool = SHAPE_TOOLS.includes(tool);
+  const showSizeControl = isPaintOrErase || isShapeTool || tool === 'screentone';
+  const showOpacityControl =
+    isPaintOrErase ||
+    isShapeTool ||
+    tool === 'screentone' ||
+    tool === 'fill' ||
+    tool === 'focusLines' ||
+    tool === 'speedLines';
+  const showPatternControl = STROKE_PATTERN_TOOLS.includes(tool);
+  const showTaperControl = TAPERABLE_PROP_TOOLS.includes(tool);
+  const hasActiveSelection = hasLassoSelection || hasMaskSelection;
+  const showColorSection =
+    hasActiveSelection ||
+    !['eraser', 'smudge', 'pan', 'lasso', 'wand', 'transform', 'whiteink'].includes(tool);
 
   return (
     <div className="space-y-5 pb-4 text-xs">
@@ -530,206 +611,306 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
         </button>
       )}
 
-      {/* Stroke & Stabilizer Controls */}
-      <div className="space-y-3">
-        <div>
-          <div className="flex items-center justify-between mb-1">
-            <label htmlFor="brush-size" className="font-medium text-neutral-700 dark:text-neutral-300">
-              Tamaño
-            </label>
-            <span className="font-mono text-neutral-900 dark:text-neutral-100">{brush.size} px</span>
-          </div>
-          <input
-            id="brush-size"
-            type="range"
-            min={1}
-            max={90}
-            value={brush.size}
-            onChange={(e) => onChangeBrush({ size: Number(e.target.value) })}
-            className="w-full accent-blue-600"
-          />
-        </div>
-
-        <div>
-          <div className="flex items-center justify-between mb-1">
-            <label htmlFor="brush-opacity" className="font-medium text-neutral-700 dark:text-neutral-300">
-              Opacidad
-            </label>
-            <span className="font-mono text-neutral-900 dark:text-neutral-100">
-              {Math.round(brush.opacity * 100)}%
-            </span>
-          </div>
-          <input
-            id="brush-opacity"
-            type="range"
-            min={5}
-            max={100}
-            value={Math.round(brush.opacity * 100)}
-            onChange={(e) => onChangeBrush({ opacity: Number(e.target.value) / 100 })}
-            className="w-full accent-blue-600"
-          />
-        </div>
-
-        <div>
-          <div className="flex items-center justify-between mb-1">
-            <label htmlFor="brush-smoothing" className="font-medium text-neutral-700 dark:text-neutral-300">
-              Suavizado del trazo
-            </label>
-            <span className="font-mono text-neutral-900 dark:text-neutral-100">
-              {Math.round(brush.smoothing * 100)}%
-            </span>
-          </div>
-          <input
-            id="brush-smoothing"
-            type="range"
-            min={0}
-            max={95}
-            value={Math.round(brush.smoothing * 100)}
-            onChange={(e) => onChangeBrush({ smoothing: Number(e.target.value) / 100 })}
-            className="w-full accent-blue-600"
-          />
-        </div>
-
-        <div>
-          <div className="flex items-center justify-between mb-1">
-            <label htmlFor="brush-rope" className="font-medium text-neutral-700 dark:text-neutral-300">
-              Estabilizador (cuerda)
-            </label>
-            <span className="font-mono text-neutral-900 dark:text-neutral-100">
-              {brush.stabilizerRope} px
-            </span>
-          </div>
-          <input
-            id="brush-rope"
-            type="range"
-            min={0}
-            max={28}
-            value={brush.stabilizerRope}
-            onChange={(e) => onChangeBrush({ stabilizerRope: Number(e.target.value) })}
-            className="w-full accent-blue-600"
-          />
-        </div>
-
-        <div>
-          <span className="block font-medium text-neutral-700 dark:text-neutral-300 mb-1">
-            Estilo de línea
-          </span>
-          <div className="grid grid-cols-3 gap-1">
-            {(
-              [
-                { id: 'solid', label: 'Continuo' },
-                { id: 'dashed', label: 'Guiones' },
-                { id: 'dotted', label: 'Punteado' },
-              ] as Array<{ id: StrokePattern; label: string }>
-            ).map((sp) => (
-              <button
-                key={sp.id}
-                type="button"
-                onClick={() => onChangeBrush({ strokePattern: sp.id })}
-                className={`py-1 rounded-md border font-medium transition-colors ${
-                  brush.strokePattern === sp.id
-                    ? 'bg-blue-600 text-white border-blue-600'
-                    : 'border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800'
-                }`}
-              >
-                {sp.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <label className="flex items-center justify-between gap-2 pt-1 cursor-pointer">
-          <span className="text-neutral-700 dark:text-neutral-300 font-medium">
-            Presión e inclinación (lápiz)
-          </span>
-          <input
-            type="checkbox"
-            checked={brush.pressureEnabled}
-            onChange={(e) => onChangeBrush({ pressureEnabled: e.target.checked })}
-            className="w-4 h-4 accent-blue-600 rounded"
-          />
-        </label>
-
-        {brush.pressureEnabled && (
-          <div>
-            <div className="flex items-center justify-between mb-1">
-              <label htmlFor="pressure-gamma" className="text-neutral-600 dark:text-neutral-400">
-                Curva de presión ({brush.pressureGamma < 0.9 ? 'Suave' : brush.pressureGamma > 1.15 ? 'Firme' : 'Lineal'})
-              </label>
-              <span className="font-mono text-neutral-900 dark:text-neutral-100">
-                {brush.pressureGamma.toFixed(2)}
-              </span>
-            </div>
-            <input
-              id="pressure-gamma"
-              type="range"
-              min={0.45}
-              max={2.0}
-              step={0.05}
-              value={brush.pressureGamma}
-              onChange={(e) => onChangeBrush({ pressureGamma: Number(e.target.value) })}
-              className="w-full accent-blue-600"
-            />
-          </div>
-        )}
-
-        <div className="pt-2 border-t border-neutral-200/70 dark:border-neutral-800 space-y-2">
-          <label className="flex items-center justify-between gap-2 cursor-pointer">
-            <span className="text-neutral-700 dark:text-neutral-300 font-medium">
-              Colitas en trazos (afilado)
-            </span>
-            <input
-              type="checkbox"
-              checked={brush.taperEnabled}
-              onChange={(e) => onChangeBrush({ taperEnabled: e.target.checked })}
-              className="w-4 h-4 accent-blue-600 rounded"
-            />
-          </label>
-
-          {brush.taperEnabled && (
-            <div className="grid grid-cols-2 gap-2.5">
+      {/* Contextual Stroke, Stabilizer & Opacity Controls */}
+      {(showSizeControl || showOpacityControl) && (
+        <div className="space-y-3">
+          {showSizeControl && (() => {
+            const toolDefault = getToolDefaultBrushPatch(tool);
+            const isModified = Boolean(
+              toolDefault &&
+                ((typeof toolDefault.size === 'number' && brush.size !== toolDefault.size) ||
+                  (typeof toolDefault.opacity === 'number' &&
+                    Math.abs(brush.opacity - toolDefault.opacity) > 0.02))
+            );
+            return (
               <div>
-                <div className="flex justify-between mb-1">
-                  <label htmlFor="taper-start" className="text-neutral-600 dark:text-neutral-400">
-                    Colita inicial
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label htmlFor="brush-size" className="font-medium text-neutral-700 dark:text-neutral-300">
+                    {isShapeTool ? 'Grosor de trazo' : 'Tamaño'}
                   </label>
-                  <span className="font-mono text-neutral-900 dark:text-neutral-100">
-                    {brush.taperStart}%
-                  </span>
+                  <div className="flex items-center gap-2">
+                    {toolDefault && isModified && (
+                      <button
+                        type="button"
+                        onClick={() => onChangeBrush(toolDefault)}
+                        title="Restaurar tamaño y ajustes predeterminados de esta herramienta"
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-[10px] font-semibold transition-colors"
+                      >
+                        <RotateCcw className="w-2.5 h-2.5" />
+                        <span>Por defecto</span>
+                      </button>
+                    )}
+                    <span className="font-mono text-neutral-900 dark:text-neutral-100">{brush.size} px</span>
+                  </div>
                 </div>
                 <input
-                  id="taper-start"
+                  id="brush-size"
                   type="range"
-                  min={0}
-                  max={100}
-                  value={brush.taperStart}
-                  onChange={(e) => onChangeBrush({ taperStart: Number(e.target.value) })}
+                  min={1}
+                  max={90}
+                  value={brush.size}
+                  onChange={(e) => onChangeBrush({ size: Number(e.target.value) })}
                   className="w-full accent-blue-600"
                 />
               </div>
+            );
+          })()}
+
+          {showOpacityControl && (
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label htmlFor="brush-opacity" className="font-medium text-neutral-700 dark:text-neutral-300">
+                  Opacidad
+                </label>
+                <span className="font-mono text-neutral-900 dark:text-neutral-100">
+                  {Math.round(brush.opacity * 100)}%
+                </span>
+              </div>
+              <input
+                id="brush-opacity"
+                type="range"
+                min={5}
+                max={100}
+                value={Math.round(brush.opacity * 100)}
+                onChange={(e) => onChangeBrush({ opacity: Number(e.target.value) / 100 })}
+                className="w-full accent-blue-600"
+              />
+            </div>
+          )}
+
+          {isPaintOrErase && (
+            <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/80 dark:bg-neutral-900/60 p-2.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-neutral-800 dark:text-neutral-200">
+                  <Spline className="w-3.5 h-3.5 text-blue-600" />
+                  Estabilizador de trazo
+                </span>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer text-[11px] font-medium">
+                  <span className={brush.smoothing > 0 || brush.stabilizerRope > 0 ? 'text-blue-600 dark:text-blue-400' : 'text-neutral-500'}>
+                    {brush.smoothing > 0 || brush.stabilizerRope > 0 ? 'Activo' : 'Off'}
+                  </span>
+                  <input
+                    type="checkbox"
+                    aria-label="Activar estabilizador de trazo"
+                    checked={brush.smoothing > 0 || brush.stabilizerRope > 0}
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        onChangeBrush({ smoothing: 0.45, stabilizerRope: 0 });
+                      } else {
+                        onChangeBrush({ smoothing: 0, stabilizerRope: 0 });
+                      }
+                    }}
+                    className="w-4 h-4 accent-blue-600 rounded"
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-4 gap-1">
+                {[
+                  { label: 'Suave', smoothing: 0.22, rope: 0 },
+                  { label: 'Medio', smoothing: 0.45, rope: 0 },
+                  { label: 'Alto', smoothing: 0.65, rope: 5 },
+                  { label: 'Cuerda', smoothing: 0.78, rope: 12 },
+                ].map((preset) => {
+                  const isActive =
+                    Math.abs(brush.smoothing - preset.smoothing) < 0.06 &&
+                    Math.abs(brush.stabilizerRope - preset.rope) <= 1;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() =>
+                        onChangeBrush({
+                          smoothing: preset.smoothing,
+                          stabilizerRope: preset.rope,
+                        })
+                      }
+                      className={`py-1 rounded-md border text-[11px] font-medium transition-colors ${
+                        isActive
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+
               <div>
-                <div className="flex justify-between mb-1">
-                  <label htmlFor="taper-end" className="text-neutral-600 dark:text-neutral-400">
-                    Colita final
+                <div className="flex items-center justify-between mb-1">
+                  <label htmlFor="brush-smoothing" className="text-neutral-600 dark:text-neutral-400">
+                    Suavizado
                   </label>
                   <span className="font-mono text-neutral-900 dark:text-neutral-100">
-                    {brush.taperEnd}%
+                    {Math.round(brush.smoothing * 100)}%
                   </span>
                 </div>
                 <input
-                  id="taper-end"
+                  id="brush-smoothing"
                   type="range"
                   min={0}
-                  max={100}
-                  value={brush.taperEnd}
-                  onChange={(e) => onChangeBrush({ taperEnd: Number(e.target.value) })}
+                  max={95}
+                  value={Math.round(brush.smoothing * 100)}
+                  onChange={(e) => onChangeBrush({ smoothing: Number(e.target.value) / 100 })}
                   className="w-full accent-blue-600"
                 />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label htmlFor="brush-rope" className="text-neutral-600 dark:text-neutral-400">
+                    Cuerda de arrastre
+                  </label>
+                  <span className="font-mono text-neutral-900 dark:text-neutral-100">
+                    {brush.stabilizerRope} px
+                  </span>
+                </div>
+                <input
+                  id="brush-rope"
+                  type="range"
+                  min={0}
+                  max={28}
+                  value={brush.stabilizerRope}
+                  onChange={(e) => onChangeBrush({ stabilizerRope: Number(e.target.value) })}
+                  className="w-full accent-blue-600"
+                />
+                <p className="mt-1 text-[10px] leading-snug text-neutral-500 dark:text-neutral-400">
+                  0 px = trazo instantáneo en el punto exacto; &gt;0 px = arrastre detrás del puntero para curvas suaves.
+                </p>
               </div>
             </div>
           )}
+
+          {showPatternControl && (
+            <div>
+              <span className="block font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                Estilo de línea
+              </span>
+              <div className="grid grid-cols-3 gap-1">
+                {(
+                  [
+                    { id: 'solid', label: 'Continuo' },
+                    { id: 'dashed', label: 'Guiones' },
+                    { id: 'dotted', label: 'Punteado' },
+                  ] as Array<{ id: StrokePattern; label: string }>
+                ).map((sp) => (
+                  <button
+                    key={sp.id}
+                    type="button"
+                    onClick={() => onChangeBrush({ strokePattern: sp.id })}
+                    className={`py-1 rounded-md border font-medium transition-colors ${
+                      brush.strokePattern === sp.id
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                    }`}
+                  >
+                    {sp.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {isPaintOrErase && (
+            <>
+              <label className="flex items-center justify-between gap-2 pt-1 cursor-pointer">
+                <span className="text-neutral-700 dark:text-neutral-300 font-medium">
+                  Presión e inclinación (lápiz)
+                </span>
+                <input
+                  type="checkbox"
+                  checked={brush.pressureEnabled}
+                  onChange={(e) => onChangeBrush({ pressureEnabled: e.target.checked })}
+                  className="w-4 h-4 accent-blue-600 rounded"
+                />
+              </label>
+
+              {brush.pressureEnabled && (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label htmlFor="pressure-gamma" className="text-neutral-600 dark:text-neutral-400">
+                      Curva de presión ({brush.pressureGamma < 0.9 ? 'Suave' : brush.pressureGamma > 1.15 ? 'Firme' : 'Lineal'})
+                    </label>
+                    <span className="font-mono text-neutral-900 dark:text-neutral-100">
+                      {brush.pressureGamma.toFixed(2)}
+                    </span>
+                  </div>
+                  <input
+                    id="pressure-gamma"
+                    type="range"
+                    min={0.45}
+                    max={2.0}
+                    step={0.05}
+                    value={brush.pressureGamma}
+                    onChange={(e) => onChangeBrush({ pressureGamma: Number(e.target.value) })}
+                    className="w-full accent-blue-600"
+                  />
+                </div>
+              )}
+            </>
+          )}
+
+          {showTaperControl && (
+            <div className="pt-2 border-t border-neutral-200/70 dark:border-neutral-800 space-y-2">
+              <label className="flex items-center justify-between gap-2 cursor-pointer">
+                <span className="text-neutral-700 dark:text-neutral-300 font-medium">
+                  Colitas en trazos (afilado)
+                </span>
+                <input
+                  type="checkbox"
+                  checked={brush.taperEnabled}
+                  onChange={(e) => onChangeBrush({ taperEnabled: e.target.checked })}
+                  className="w-4 h-4 accent-blue-600 rounded"
+                />
+              </label>
+
+              {brush.taperEnabled && (
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <div className="flex justify-between mb-1">
+                      <label htmlFor="taper-start" className="text-neutral-600 dark:text-neutral-400">
+                        Colita inicial
+                      </label>
+                      <span className="font-mono text-neutral-900 dark:text-neutral-100">
+                        {brush.taperStart}%
+                      </span>
+                    </div>
+                    <input
+                      id="taper-start"
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={brush.taperStart}
+                      onChange={(e) => onChangeBrush({ taperStart: Number(e.target.value) })}
+                      className="w-full accent-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex justify-between mb-1">
+                      <label htmlFor="taper-end" className="text-neutral-600 dark:text-neutral-400">
+                        Colita final
+                      </label>
+                      <span className="font-mono text-neutral-900 dark:text-neutral-100">
+                        {brush.taperEnd}%
+                      </span>
+                    </div>
+                    <input
+                      id="taper-end"
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={brush.taperEnd}
+                      onChange={(e) => onChangeBrush({ taperEnd: Number(e.target.value) })}
+                      className="w-full accent-blue-600"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
-      </div>
+      )}
 
       {/* Contextual Shape Fill & Polygon/Star Controls */}
       {isShapeWithFill && (
@@ -1119,12 +1300,13 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
               : 'Aplicar enfoque al centro'}
           </button>
           <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-            Consejo: haz clic rápido para cubrir toda la página o arrastra un área para encuadrar una viñeta.
+            Arrastra un área sobre el lienzo para encuadrar una viñeta, o usa el botón de arriba para cubrir toda la página.
           </p>
         </div>
       )}
 
       {/* Color Picker, Favorites & History */}
+      {showColorSection && (
       <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-3">
         <div className="flex items-center justify-between">
           <span className="font-semibold text-neutral-800 dark:text-neutral-200">Color</span>
@@ -1211,6 +1393,7 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {/* Manga Panel Generator */}
       <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2">
@@ -1255,9 +1438,20 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
 
       {/* Symmetry, Guides & Perspective */}
       <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
-        <div className="flex items-center gap-1.5 font-semibold text-neutral-800 dark:text-neutral-200">
-          <Compass className="w-3.5 h-3.5 text-blue-600" />
-          <span>Simetría, reglas y perspectiva</span>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 font-semibold text-neutral-800 dark:text-neutral-200">
+            <Compass className="w-3.5 h-3.5 text-blue-600" />
+            <span>Simetría, reglas y perspectiva</span>
+          </div>
+          {guideType !== 'none' && (
+            <button
+              type="button"
+              onClick={() => onChangeGuideType('none')}
+              className="text-[11px] font-medium text-red-600 hover:underline shrink-0"
+            >
+              Quitar guía
+            </button>
+          )}
         </div>
         <select
           aria-label="Tipo de guía o perspectiva"
@@ -1339,7 +1533,7 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
           guideType === 'perspective2' ||
           guideType === 'perspective3') && (
           <label className="flex items-center justify-between cursor-pointer">
-            <span>Ajustar trazo a la guía</span>
+            <span>Ajustar trazo libre a la guía</span>
             <input
               type="checkbox"
               checked={perspective.snapToGuide}

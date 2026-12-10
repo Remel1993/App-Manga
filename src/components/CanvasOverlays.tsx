@@ -1,14 +1,16 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import type {
   ExerciseId,
   GuideType,
   MannequinJoints,
+  OverlayGuideTransform,
   PerspectiveState,
   ProportionGuideType,
   SpeechItem,
   TracingConfig,
   TransformBoxInfo,
 } from '../types/studio';
+import { moveMannequinJoint } from '../utils/didacticData';
 
 export type TransformHandleMode =
   | 'move'
@@ -27,11 +29,16 @@ interface CanvasOverlaysProps {
   showPrintGuides: boolean;
   proportionGuide: ProportionGuideType;
   proportionOpacity: number;
+  proportionTransform: OverlayGuideTransform;
+  onUpdateProportionTransform: (next: OverlayGuideTransform) => void;
   exerciseId: ExerciseId;
+  exerciseTransform: OverlayGuideTransform;
+  onUpdateExerciseTransform: (next: OverlayGuideTransform) => void;
   tracing: TracingConfig;
   showMannequin: boolean;
   mannequin: MannequinJoints;
   mannequinOpacity: number;
+  mannequinLocked: boolean;
   onUpdateMannequin: (next: MannequinJoints) => void;
   speechItems: SpeechItem[];
   selectedSpeechId: string | null;
@@ -44,6 +51,8 @@ interface CanvasOverlaysProps {
   isDrawing: boolean;
   transformBox?: TransformBoxInfo | null;
   onTransformHandleDown?: (mode: TransformHandleMode, e: React.PointerEvent) => void;
+  cancelDragRef?: React.MutableRefObject<(() => void) | null>;
+  onOverlayDragActiveChange?: (active: boolean) => void;
 }
 
 const MANNEQUIN_BONES: Array<[keyof MannequinJoints, keyof MannequinJoints]> = [
@@ -74,11 +83,16 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
   showPrintGuides,
   proportionGuide,
   proportionOpacity,
+  proportionTransform,
+  onUpdateProportionTransform,
   exerciseId,
+  exerciseTransform,
+  onUpdateExerciseTransform,
   tracing,
   showMannequin,
   mannequin,
   mannequinOpacity,
+  mannequinLocked,
   onUpdateMannequin,
   speechItems,
   selectedSpeechId,
@@ -91,16 +105,37 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
   isDrawing,
   transformBox,
   onTransformHandleDown,
+  cancelDragRef,
+  onOverlayDragActiveChange,
 }) => {
+  const activeDragRef = useRef<{ pointerId: number; cleanup: () => void } | null>(null);
+
+  useEffect(() => {
+    if (cancelDragRef) {
+      cancelDragRef.current = () => {
+        activeDragRef.current?.cleanup();
+      };
+    }
+    return () => {
+      if (cancelDragRef) cancelDragRef.current = null;
+      activeDragRef.current?.cleanup();
+    };
+  }, [cancelDragRef]);
+
   const startDrag = (
     e: React.PointerEvent,
     onMoveTotalDelta: (totalDxCanvas: number, totalDyCanvas: number) => void
   ) => {
     e.stopPropagation();
     e.preventDefault();
+    if (activeDragRef.current !== null) {
+      return;
+    }
+
+    const activePointerId = e.pointerId;
     const target = e.currentTarget as Element;
     try {
-      target.setPointerCapture?.(e.pointerId);
+      target.setPointerCapture?.(activePointerId);
     } catch {
       // ignore synthetic capture error
     }
@@ -110,7 +145,9 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
     const cos = Math.cos(rad);
     const sin = Math.sin(rad);
 
+    let cleaned = false;
     const handleMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
       const sx = (ev.clientX - startX) / zoom;
       const sy = (ev.clientY - startY) / zoom;
       const rx = sx * cos - sy * sin;
@@ -119,11 +156,31 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
       const dy = ry;
       onMoveTotalDelta(dx, dy);
     };
-    const handleUp = () => {
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
       window.removeEventListener('pointercancel', handleUp);
+      try {
+        if (target.hasPointerCapture?.(activePointerId)) {
+          target.releasePointerCapture(activePointerId);
+        }
+      } catch {
+        // ignore synthetic release error
+      }
+      if (activeDragRef.current?.pointerId === activePointerId) {
+        activeDragRef.current = null;
+        onOverlayDragActiveChange?.(false);
+      }
     };
+    const handleUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      cleanup();
+    };
+
+    activeDragRef.current = { pointerId: activePointerId, cleanup };
+    onOverlayDragActiveChange?.(true);
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
     window.addEventListener('pointercancel', handleUp);
@@ -157,8 +214,156 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
     guideType === 'perspective2' ||
     guideType === 'perspective3';
 
+  const rulerCx = perspective.rulerOrigin?.x ?? width / 2;
+  const rulerCy = perspective.rulerOrigin?.y ?? height / 2;
+  const symCx = perspective.symmetryCenter?.x ?? width / 2;
+  const symCy = perspective.symmetryCenter?.y ?? height / 2;
+
+  const renderTransformableGuide = (
+    tr: OverlayGuideTransform,
+    onUpdate: (next: OverlayGuideTransform) => void,
+    hw: number,
+    hh: number,
+    accentHex: string,
+    children: React.ReactNode
+  ) => {
+    const safeScale = Math.max(0.2, tr.scale);
+    const inv = 1 / Math.max(0.15, zoom * safeScale);
+    const rotHandleY = -hh - 28 * inv;
+
+    return (
+      <g transform={`translate(${tr.x}, ${tr.y}) rotate(${tr.rotationDeg}) scale(${safeScale})`}>
+        {children}
+
+        {!isDrawing && !tr.locked && (
+          <g>
+            {/* Interactive Bounding Frame (drag anywhere inside to move) */}
+            <rect
+              x={-hw}
+              y={-hh}
+              width={hw * 2}
+              height={hh * 2}
+              fill="rgba(14, 165, 233, 0.03)"
+              stroke={accentHex}
+              strokeWidth={1.3 * inv}
+              strokeDasharray={`${5 * inv} ${4 * inv}`}
+              className="pointer-events-auto cursor-move"
+              onPointerDown={(e) => {
+                const initX = tr.x;
+                const initY = tr.y;
+                const base = tr;
+                startDrag(e, (dx, dy) =>
+                  onUpdate({
+                    ...base,
+                    x: initX + dx,
+                    y: initY + dy,
+                  })
+                );
+              }}
+            />
+
+            {/* Center Move Handle */}
+            <g
+              className="pointer-events-auto cursor-move"
+              onPointerDown={(e) => {
+                const initX = tr.x;
+                const initY = tr.y;
+                const base = tr;
+                startDrag(e, (dx, dy) =>
+                  onUpdate({
+                    ...base,
+                    x: initX + dx,
+                    y: initY + dy,
+                  })
+                );
+              }}
+            >
+              <circle
+                cx={0}
+                cy={0}
+                r={9.5 * inv}
+                fill={accentHex}
+                stroke="#FFFFFF"
+                strokeWidth={2 * inv}
+              />
+              <line x1={-4.5 * inv} y1={0} x2={4.5 * inv} y2={0} stroke="#FFFFFF" strokeWidth={1.5 * inv} />
+              <line x1={0} y1={-4.5 * inv} x2={0} y2={4.5 * inv} stroke="#FFFFFF" strokeWidth={1.5 * inv} />
+            </g>
+
+            {/* Top Rotation Handle */}
+            <line
+              x1={0}
+              y1={-hh}
+              x2={0}
+              y2={rotHandleY}
+              stroke={accentHex}
+              strokeWidth={1.5 * inv}
+            />
+            <circle
+              cx={0}
+              cy={rotHandleY}
+              r={8 * inv}
+              fill="#10B981"
+              stroke="#FFFFFF"
+              strokeWidth={2 * inv}
+              className="pointer-events-auto cursor-grab active:cursor-grabbing"
+              onPointerDown={(e) => {
+                const base = tr;
+                const rad = (tr.rotationDeg * Math.PI) / 180;
+                const rDist = rotHandleY * safeScale;
+                const initDx = -rDist * Math.sin(rad);
+                const initDy = rDist * Math.cos(rad);
+                startDrag(e, (dx, dy) => {
+                  const curX = initDx + dx;
+                  const curY = initDy + dy;
+                  let nextDeg = Math.round((Math.atan2(curY, curX) * 180) / Math.PI + 90);
+                  while (nextDeg > 180) nextDeg -= 360;
+                  while (nextDeg < -180) nextDeg += 360;
+                  onUpdate({ ...base, rotationDeg: nextDeg });
+                });
+              }}
+            />
+
+            {/* Bottom-Right Scale Handle */}
+            <rect
+              x={hw - 7.5 * inv}
+              y={hh - 7.5 * inv}
+              width={15 * inv}
+              height={15 * inv}
+              rx={3 * inv}
+              fill="#FFFFFF"
+              stroke={accentHex}
+              strokeWidth={2 * inv}
+              className="pointer-events-auto cursor-nwse-resize"
+              onPointerDown={(e) => {
+                const base = tr;
+                const rad = (tr.rotationDeg * Math.PI) / 180;
+                const cos = Math.cos(rad);
+                const sin = Math.sin(rad);
+                const initDx = (hw * cos - hh * sin) * safeScale;
+                const initDy = (hw * sin + hh * cos) * safeScale;
+                const baseDist = Math.max(20, Math.hypot(hw, hh));
+                startDrag(e, (dx, dy) => {
+                  const curDist = Math.hypot(initDx + dx, initDy + dy);
+                  const nextScale = Math.max(
+                    0.25,
+                    Math.min(4.0, Number((curDist / baseDist).toFixed(3)))
+                  );
+                  onUpdate({ ...base, scale: nextScale });
+                });
+              }}
+            />
+          </g>
+        )}
+      </g>
+    );
+  };
+
   return (
-    <div className="absolute inset-0 pointer-events-none select-none overflow-hidden">
+    <div
+      data-canvas-overlays="true"
+      className="absolute inset-0 pointer-events-none select-none touch-none overflow-hidden"
+    >
       {/* Tracing Reference Image */}
       {tracing.visible && tracing.imageDataUrl && (
         <img
@@ -178,7 +383,7 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
         width={width}
         height={height}
         viewBox={`0 0 ${width} ${height}`}
-        className="absolute inset-0 w-full h-full overflow-visible"
+        className="absolute inset-0 w-full h-full touch-none overflow-visible"
       >
         {/* Print Bleed & Safe Crop Guides */}
         {showPrintGuides && (
@@ -212,35 +417,83 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
           </g>
         )}
 
-        {/* Straight Ruler */}
+        {/* Straight Ruler (movable & rotatable) */}
         {guideType === 'ruler' && (
-          <g opacity={0.7}>
+          <g opacity={0.78}>
             {(() => {
               const rad = (perspective.rulerAngle * Math.PI) / 180;
-              const cx = width / 2;
-              const cy = height / 2;
-              const len = Math.hypot(width, height);
+              const cos = Math.cos(rad);
+              const sin = Math.sin(rad);
+              const len = Math.hypot(width, height) * 1.5;
+              const angleHandleX = rulerCx + cos * (110 / zoom);
+              const angleHandleY = rulerCy + sin * (110 / zoom);
               return (
-                <line
-                  x1={cx - Math.cos(rad) * len}
-                  y1={cy - Math.sin(rad) * len}
-                  x2={cx + Math.cos(rad) * len}
-                  y2={cy + Math.sin(rad) * len}
-                  stroke="#2563EB"
-                  strokeWidth={2 / zoom}
-                  strokeDasharray={`${8 / zoom} ${4 / zoom}`}
-                />
+                <>
+                  <line
+                    x1={rulerCx - cos * len}
+                    y1={rulerCy - sin * len}
+                    x2={rulerCx + cos * len}
+                    y2={rulerCy + sin * len}
+                    stroke="#2563EB"
+                    strokeWidth={2 / zoom}
+                    strokeDasharray={`${8 / zoom} ${4 / zoom}`}
+                  />
+                  {!isDrawing && (
+                    <g>
+                      <circle
+                        cx={rulerCx}
+                        cy={rulerCy}
+                        r={8.5 / zoom}
+                        fill="#2563EB"
+                        stroke="#FFFFFF"
+                        strokeWidth={2 / zoom}
+                        className="pointer-events-auto cursor-move"
+                        onPointerDown={(e) => {
+                          const initX = rulerCx;
+                          const initY = rulerCy;
+                          const baseP = perspective;
+                          startDrag(e, (dx, dy) =>
+                            onUpdatePerspective({
+                              ...baseP,
+                              rulerOrigin: { x: initX + dx, y: initY + dy },
+                            })
+                          );
+                        }}
+                      />
+                      <circle
+                        cx={angleHandleX}
+                        cy={angleHandleY}
+                        r={7 / zoom}
+                        fill="#10B981"
+                        stroke="#FFFFFF"
+                        strokeWidth={2 / zoom}
+                        className="pointer-events-auto cursor-grab active:cursor-grabbing"
+                        onPointerDown={(e) => {
+                          const baseP = perspective;
+                          const initDx = cos * (110 / zoom);
+                          const initDy = sin * (110 / zoom);
+                          startDrag(e, (dx, dy) => {
+                            const deg = Math.round(
+                              (Math.atan2(initDy + dy, initDx + dx) * 180) / Math.PI
+                            );
+                            onUpdatePerspective({ ...baseP, rulerAngle: deg });
+                          });
+                        }}
+                      />
+                    </g>
+                  )}
+                </>
               );
             })()}
           </g>
         )}
 
-        {/* Symmetry Rulers */}
+        {/* Symmetry Rulers (movable center) */}
         {(guideType === 'symmetry-v' || guideType === 'symmetry-quad') && (
           <line
-            x1={width / 2}
+            x1={symCx}
             y1={0}
-            x2={width / 2}
+            x2={symCx}
             y2={height}
             stroke="#7C3AED"
             strokeWidth={1.8 / zoom}
@@ -251,9 +504,9 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
         {(guideType === 'symmetry-h' || guideType === 'symmetry-quad') && (
           <line
             x1={0}
-            y1={height / 2}
+            y1={symCy}
             x2={width}
-            y2={height / 2}
+            y2={symCy}
             stroke="#7C3AED"
             strokeWidth={1.8 / zoom}
             strokeDasharray={`${8 / zoom} ${4 / zoom}`}
@@ -264,20 +517,45 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
           <g opacity={0.65} stroke="#7C3AED" strokeWidth={1.4 / zoom} strokeDasharray={`${6 / zoom} ${4 / zoom}`}>
             {Array.from({ length: perspective.radialAxes }).map((_, i) => {
               const theta = (i * 2 * Math.PI) / perspective.radialAxes;
-              const len = Math.hypot(width, height);
+              const len = Math.hypot(width, height) * 1.5;
               return (
                 <line
                   key={i}
-                  x1={width / 2}
-                  y1={height / 2}
-                  x2={width / 2 + Math.cos(theta) * len}
-                  y2={height / 2 + Math.sin(theta) * len}
+                  x1={symCx}
+                  y1={symCy}
+                  x2={symCx + Math.cos(theta) * len}
+                  y2={symCy + Math.sin(theta) * len}
                 />
               );
             })}
-            <circle cx={width / 2} cy={height / 2} r={5 / zoom} fill="#7C3AED" />
           </g>
         )}
+        {(guideType === 'symmetry-v' ||
+          guideType === 'symmetry-h' ||
+          guideType === 'symmetry-quad' ||
+          guideType === 'symmetry-radial') &&
+          !isDrawing && (
+            <circle
+              cx={symCx}
+              cy={symCy}
+              r={8.5 / zoom}
+              fill="#7C3AED"
+              stroke="#FFFFFF"
+              strokeWidth={2 / zoom}
+              className="pointer-events-auto cursor-move"
+              onPointerDown={(e) => {
+                const initX = symCx;
+                const initY = symCy;
+                const baseP = perspective;
+                startDrag(e, (dx, dy) =>
+                  onUpdatePerspective({
+                    ...baseP,
+                    symmetryCenter: { x: initX + dx, y: initY + dy },
+                  })
+                );
+              }}
+            />
+          )}
 
         {/* Perspective 1, 2 & 3 Points */}
         {isPerspective && (
@@ -362,181 +640,228 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
           </g>
         )}
 
-        {/* Proportion Guides */}
+        {/* Proportion Guides (movable, scalable, rotatable & lockable) */}
         {proportionGuide !== 'none' && (
           <g opacity={proportionOpacity} stroke="#0EA5E9" fill="none" strokeWidth={1.6}>
-            {proportionGuide === 'face-front' && (
-              <g transform={`translate(${width * 0.5}, ${height * 0.45})`}>
-                <circle cx={0} cy={-40} r={110} />
-                <path d="M -110 -40 L -95 75 L 0 135 L 95 75 L 110 -40" />
-                <line x1={0} y1={-165} x2={0} y2={150} strokeDasharray="5 4" />
-                <line x1={-125} y1={-40} x2={125} y2={-40} strokeDasharray="5 4" />
-                <line x1={-110} y1={5} x2={110} y2={5} />
-                <line x1={-75} y1={55} x2={75} y2={55} strokeDasharray="3 3" />
-                <line x1={-55} y1={90} x2={55} y2={90} strokeDasharray="3 3" />
-                <ellipse cx={-48} cy={5} rx={22} ry={12} />
-                <ellipse cx={48} cy={5} rx={22} ry={12} />
-              </g>
-            )}
+            {proportionGuide === 'face-front' &&
+              renderTransformableGuide(
+                proportionTransform,
+                onUpdateProportionTransform,
+                140,
+                170,
+                '#0284C7',
+                <g>
+                  <circle cx={0} cy={-40} r={110} />
+                  <path d="M -110 -40 L -95 75 L 0 135 L 95 75 L 110 -40" />
+                  <line x1={0} y1={-165} x2={0} y2={150} strokeDasharray="5 4" />
+                  <line x1={-125} y1={-40} x2={125} y2={-40} strokeDasharray="5 4" />
+                  <line x1={-110} y1={5} x2={110} y2={5} />
+                  <line x1={-75} y1={55} x2={75} y2={55} strokeDasharray="3 3" />
+                  <line x1={-55} y1={90} x2={55} y2={90} strokeDasharray="3 3" />
+                  <ellipse cx={-48} cy={5} rx={22} ry={12} />
+                  <ellipse cx={48} cy={5} rx={22} ry={12} />
+                </g>
+              )}
 
-            {proportionGuide === 'face-34' && (
-              <g transform={`translate(${width * 0.5}, ${height * 0.45})`}>
-                <circle cx={0} cy={-35} r={108} />
-                <path d="M -30 -143 Q 45 -30 22 135" strokeDasharray="5 4" />
-                <path d="M -108 -35 Q -90 65 -40 112 L 22 135 L 82 70 L 105 -20" />
-                <path d="M -102 -15 Q 0 12 104 -18" strokeDasharray="4 4" />
-                <path d="M -94 20 Q 10 38 96 14" />
-                <ellipse cx={-12} cy={18} rx={19} ry={11} />
-                <ellipse cx={58} cy={12} rx={16} ry={10} />
-              </g>
-            )}
+            {proportionGuide === 'face-34' &&
+              renderTransformableGuide(
+                proportionTransform,
+                onUpdateProportionTransform,
+                130,
+                155,
+                '#0284C7',
+                <g>
+                  <circle cx={0} cy={-35} r={108} />
+                  <path d="M -30 -143 Q 45 -30 22 135" strokeDasharray="5 4" />
+                  <path d="M -108 -35 Q -90 65 -40 112 L 22 135 L 82 70 L 105 -20" />
+                  <path d="M -102 -15 Q 0 12 104 -18" strokeDasharray="4 4" />
+                  <path d="M -94 20 Q 10 38 96 14" />
+                  <ellipse cx={-12} cy={18} rx={19} ry={11} />
+                  <ellipse cx={58} cy={12} rx={16} ry={10} />
+                </g>
+              )}
 
-            {proportionGuide === 'body-8heads' && (
-              <g>
-                {Array.from({ length: 9 }).map((_, idx) => {
-                  const top = height * 0.08;
-                  const step = (height * 0.84) / 8;
-                  const y = top + idx * step;
-                  return (
-                    <g key={idx}>
+            {proportionGuide === 'body-8heads' &&
+              renderTransformableGuide(
+                proportionTransform,
+                onUpdateProportionTransform,
+                210,
+                500,
+                '#0284C7',
+                <g>
+                  {Array.from({ length: 9 }).map((_, idx) => {
+                    const top = -480;
+                    const step = 120;
+                    const y = top + idx * step;
+                    return (
+                      <g key={idx}>
+                        <line
+                          x1={-180}
+                          y1={y}
+                          x2={180}
+                          y2={y}
+                          strokeDasharray={idx === 0 || idx === 8 ? undefined : '4 4'}
+                        />
+                        <text
+                          x={-202}
+                          y={y + 4}
+                          fill="#0284C7"
+                          stroke="none"
+                          fontSize={13}
+                          fontFamily="JetBrains Mono, monospace"
+                        >
+                          {idx}
+                        </text>
+                      </g>
+                    );
+                  })}
+                  <line x1={0} y1={-480} x2={0} y2={480} />
+                  <ellipse cx={0} cy={-420} rx={36} ry={60} />
+                  <line x1={-105} y1={-300} x2={105} y2={-300} strokeWidth={2.5} />
+                  <line x1={-70} y1={0} x2={70} y2={0} strokeWidth={2.5} />
+                </g>
+              )}
+
+            {proportionGuide === 'body-manga' &&
+              renderTransformableGuide(
+                proportionTransform,
+                onUpdateProportionTransform,
+                190,
+                450,
+                '#0284C7',
+                <g>
+                  {Array.from({ length: 7 }).map((_, idx) => {
+                    const top = -420;
+                    const step = 130;
+                    const y = top + idx * step;
+                    return (
                       <line
-                        x1={width * 0.28}
+                        key={idx}
+                        x1={-165}
                         y1={y}
-                        x2={width * 0.72}
+                        x2={165}
                         y2={y}
-                        strokeDasharray={idx === 0 || idx === 8 ? undefined : '4 4'}
+                        strokeDasharray="4 4"
                       />
-                      <text
-                        x={width * 0.25}
-                        y={y + 4}
-                        fill="#0284C7"
-                        stroke="none"
-                        fontSize={12}
-                        fontFamily="JetBrains Mono, monospace"
-                      >
-                        {idx}
-                      </text>
-                    </g>
-                  );
-                })}
-                <line x1={width * 0.5} y1={height * 0.08} x2={width * 0.5} y2={height * 0.92} />
-                <ellipse cx={width * 0.5} cy={height * 0.132} rx={28} ry={(height * 0.84) / 16} />
-                <line x1={width * 0.39} y1={height * 0.24} x2={width * 0.61} y2={height * 0.24} strokeWidth={2.5} />
-                <line x1={width * 0.43} y1={height * 0.5} x2={width * 0.57} y2={height * 0.5} strokeWidth={2.5} />
-              </g>
-            )}
-
-            {proportionGuide === 'body-manga' && (
-              <g>
-                {Array.from({ length: 7 }).map((_, idx) => {
-                  const top = height * 0.1;
-                  const step = (height * 0.8) / 6.5;
-                  const y = top + idx * step;
-                  return (
-                    <line
-                      key={idx}
-                      x1={width * 0.3}
-                      y1={y}
-                      x2={width * 0.7}
-                      y2={y}
-                      strokeDasharray="4 4"
-                    />
-                  );
-                })}
-                <line x1={width * 0.5} y1={height * 0.1} x2={width * 0.5} y2={height * 0.9} />
-                <ellipse cx={width * 0.5} cy={height * 0.16} rx={34} ry={44} />
-                <polygon
-                  points={`${width * 0.41},${height * 0.27} ${width * 0.59},${height * 0.27} ${width * 0.55},${height * 0.44} ${width * 0.45},${height * 0.44}`}
-                />
-                <polygon
-                  points={`${width * 0.44},${height * 0.45} ${width * 0.56},${height * 0.45} ${width * 0.57},${height * 0.53} ${width * 0.43},${height * 0.53}`}
-                />
-              </g>
-            )}
+                    );
+                  })}
+                  <line x1={0} y1={-420} x2={0} y2={420} />
+                  <ellipse cx={0} cy={-355} rx={42} ry={56} />
+                  <polygon points="-85,-225 85,-225 48,-40 -48,-40" />
+                  <polygon points="-55,-25 55,-25 65,65 -65,65" />
+                </g>
+              )}
           </g>
         )}
 
-        {/* Guided Practice Exercises */}
+        {/* Guided Practice Exercises (movable, scalable, rotatable & lockable) */}
         {exerciseId !== 'none' && (
-          <g opacity={0.55} stroke="#059669" fill="none" strokeWidth={1.6}>
-            {exerciseId === 'lines-curves' && (
-              <g>
-                {[0.2, 0.32, 0.44].map((ry, i) => (
-                  <g key={i}>
-                    <line
-                      x1={width * 0.12}
-                      y1={height * ry}
-                      x2={width * 0.88}
-                      y2={height * ry}
-                      strokeDasharray="6 6"
-                    />
-                    <circle cx={width * 0.12} cy={height * ry} r={5} fill="#059669" />
-                    <circle cx={width * 0.88} cy={height * ry} r={5} fill="#059669" />
-                  </g>
-                ))}
-                <path
-                  d={`M ${width * 0.12} ${height * 0.62} Q ${width * 0.3} ${height * 0.5} ${width * 0.5} ${height * 0.62} T ${width * 0.88} ${height * 0.62}`}
-                  strokeDasharray="6 6"
-                />
-                <path
-                  d={`M ${width * 0.12} ${height * 0.78} C ${width * 0.35} ${height * 0.65}, ${width * 0.65} ${height * 0.9}, ${width * 0.88} ${height * 0.75}`}
-                  strokeDasharray="6 6"
-                />
-              </g>
-            )}
+          <g opacity={0.62} stroke="#059669" fill="none" strokeWidth={1.8}>
+            {exerciseId === 'lines-curves' &&
+              renderTransformableGuide(
+                exerciseTransform,
+                onUpdateExerciseTransform,
+                340,
+                250,
+                '#059669',
+                <g>
+                  {[-180, -100, -20].map((yy, i) => (
+                    <g key={i}>
+                      <line x1={-310} y1={yy} x2={310} y2={yy} strokeDasharray="6 6" />
+                      <circle cx={-310} cy={yy} r={5} fill="#059669" />
+                      <circle cx={310} cy={yy} r={5} fill="#059669" />
+                    </g>
+                  ))}
+                  <path d="M -310 90 Q -150 -10 0 90 T 310 90" strokeDasharray="6 6" />
+                  <path d="M -310 195 C -120 105, 120 265, 310 180" strokeDasharray="6 6" />
+                </g>
+              )}
 
-            {exerciseId === 'shapes-3d' && (
-              <g>
-                <rect x={width * 0.14} y={height * 0.25} width={130} height={130} strokeDasharray="5 4" />
-                <rect x={width * 0.19} y={height * 0.2} width={130} height={130} strokeDasharray="5 4" />
-                <line x1={width * 0.14} y1={height * 0.25} x2={width * 0.19} y2={height * 0.2} strokeDasharray="5 4" />
-                <line x1={width * 0.14 + 130} y1={height * 0.25} x2={width * 0.19 + 130} y2={height * 0.2} strokeDasharray="5 4" />
-                <ellipse cx={width * 0.52} cy={height * 0.26} rx={65} ry={24} strokeDasharray="5 4" />
-                <ellipse cx={width * 0.52} cy={height * 0.44} rx={65} ry={24} strokeDasharray="5 4" />
-                <line x1={width * 0.52 - 65} y1={height * 0.26} x2={width * 0.52 - 65} y2={height * 0.44} strokeDasharray="5 4" />
-                <line x1={width * 0.52 + 65} y1={height * 0.26} x2={width * 0.52 + 65} y2={height * 0.44} strokeDasharray="5 4" />
-                <circle cx={width * 0.78} cy={height * 0.35} r={75} strokeDasharray="5 4" />
-                <ellipse cx={width * 0.78} cy={height * 0.35} rx={75} ry={24} strokeDasharray="3 3" />
-              </g>
-            )}
+            {exerciseId === 'shapes-3d' &&
+              renderTransformableGuide(
+                exerciseTransform,
+                onUpdateExerciseTransform,
+                340,
+                160,
+                '#059669',
+                <g>
+                  <rect x={-310} y={-55} width={130} height={130} strokeDasharray="5 4" />
+                  <rect x={-265} y={-100} width={130} height={130} strokeDasharray="5 4" />
+                  <line x1={-310} y1={-55} x2={-265} y2={-100} strokeDasharray="5 4" />
+                  <line x1={-180} y1={-55} x2={-135} y2={-100} strokeDasharray="5 4" />
+                  <ellipse cx={-5} cy={-55} rx={65} ry={24} strokeDasharray="5 4" />
+                  <ellipse cx={-5} cy={80} rx={65} ry={24} strokeDasharray="5 4" />
+                  <line x1={-70} y1={-55} x2={-70} y2={80} strokeDasharray="5 4" />
+                  <line x1={60} y1={-55} x2={60} y2={80} strokeDasharray="5 4" />
+                  <circle cx={215} cy={0} r={80} strokeDasharray="5 4" />
+                  <ellipse cx={215} cy={0} rx={80} ry={26} strokeDasharray="3 3" />
+                </g>
+              )}
 
-            {exerciseId === 'light-sphere' && (
-              <g>
-                <circle cx={width * 0.5} cy={height * 0.48} r={140} strokeDasharray="6 4" />
-                <ellipse cx={width * 0.56} cy={height * 0.67} rx={155} ry={34} strokeDasharray="4 4" />
-                <line x1={width * 0.22} y1={height * 0.2} x2={width * 0.36} y2={height * 0.34} stroke="#D97706" strokeWidth={2.5} />
-                <circle cx={width * 0.22} cy={height * 0.2} r={14} fill="#F59E0B" stroke="none" />
-                <text x={width * 0.17} y={height * 0.16} fill="#D97706" stroke="none" fontSize={13}>
-                  Luz principal
-                </text>
-              </g>
-            )}
+            {exerciseId === 'light-sphere' &&
+              renderTransformableGuide(
+                exerciseTransform,
+                onUpdateExerciseTransform,
+                250,
+                235,
+                '#059669',
+                <g>
+                  <circle cx={10} cy={15} r={140} strokeDasharray="6 4" />
+                  <ellipse cx={50} cy={175} rx={155} ry={34} strokeDasharray="4 4" />
+                  <line x1={-190} y1={-155} x2={-90} y2={-75} stroke="#D97706" strokeWidth={2.5} />
+                  <circle cx={-190} cy={-155} r={14} fill="#F59E0B" stroke="none" />
+                  <text x={-230} y={-185} fill="#D97706" stroke="none" fontSize={14}>
+                    Luz principal
+                  </text>
+                </g>
+              )}
 
-            {exerciseId === 'manga-expressions' && (
-              <g>
-                {[
-                  { cx: width * 0.28, cy: height * 0.32, label: 'Alegría' },
-                  { cx: width * 0.72, cy: height * 0.32, label: 'Enojo' },
-                  { cx: width * 0.28, cy: height * 0.7, label: 'Sorpresa' },
-                  { cx: width * 0.72, cy: height * 0.7, label: 'Tristeza' },
-                ].map((cell) => (
-                  <g key={cell.label}>
-                    <circle cx={cell.cx} cy={cell.cy} r={85} strokeDasharray="5 4" />
-                    <line x1={cell.cx - 85} y1={cell.cy + 10} x2={cell.cx + 85} y2={cell.cy + 10} strokeDasharray="3 3" />
-                    <line x1={cell.cx} y1={cell.cy - 85} x2={cell.cx} y2={cell.cy + 95} strokeDasharray="3 3" />
-                    <text x={cell.cx - 28} y={cell.cy + 115} fill="#059669" stroke="none" fontSize={13}>
-                      {cell.label}
-                    </text>
-                  </g>
-                ))}
-              </g>
-            )}
+            {exerciseId === 'manga-expressions' &&
+              renderTransformableGuide(
+                exerciseTransform,
+                onUpdateExerciseTransform,
+                275,
+                265,
+                '#059669',
+                <g>
+                  {[
+                    { cx: -145, cy: -135, label: 'Alegría' },
+                    { cx: 145, cy: -135, label: 'Enojo' },
+                    { cx: -145, cy: 115, label: 'Sorpresa' },
+                    { cx: 145, cy: 115, label: 'Tristeza' },
+                  ].map((cell) => (
+                    <g key={cell.label}>
+                      <circle cx={cell.cx} cy={cell.cy} r={85} strokeDasharray="5 4" />
+                      <line x1={cell.cx - 85} y1={cell.cy + 10} x2={cell.cx + 85} y2={cell.cy + 10} strokeDasharray="3 3" />
+                      <line x1={cell.cx} y1={cell.cy - 85} x2={cell.cx} y2={cell.cy + 95} strokeDasharray="3 3" />
+                      <text x={cell.cx - 28} y={cell.cy + 115} fill="#059669" stroke="none" fontSize={13}>
+                        {cell.label}
+                      </text>
+                    </g>
+                  ))}
+                </g>
+              )}
           </g>
         )}
 
         {/* 2D Posable Mannequin */}
         {showMannequin && (
           <g opacity={mannequinOpacity}>
+            {/* Anatomical Ribcage & Pelvis guides */}
+            <polygon
+              points={`${mannequin.lShoulder.x},${mannequin.lShoulder.y} ${mannequin.rShoulder.x},${mannequin.rShoulder.y} ${(mannequin.rHip.x + mannequin.pelvis.x) / 2},${(mannequin.rHip.y + mannequin.neck.y) / 2} ${(mannequin.lHip.x + mannequin.pelvis.x) / 2},${(mannequin.lHip.y + mannequin.neck.y) / 2}`}
+              fill="rgba(79, 70, 229, 0.08)"
+              stroke="#4F46E5"
+              strokeWidth={1.5 / zoom}
+              strokeLinejoin="round"
+            />
+            <polygon
+              points={`${mannequin.lHip.x},${mannequin.lHip.y} ${mannequin.rHip.x},${mannequin.rHip.y} ${mannequin.pelvis.x},${mannequin.pelvis.y + 8}`}
+              fill="rgba(79, 70, 229, 0.12)"
+              stroke="#4F46E5"
+              strokeWidth={1.5 / zoom}
+              strokeLinejoin="round"
+            />
             {MANNEQUIN_BONES.map(([a, b]) => (
               <line
                 key={`${a}-${b}`}
@@ -547,41 +872,62 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
                 stroke="#4F46E5"
                 strokeWidth={Math.max(4, 5 / zoom)}
                 strokeLinecap="round"
-                opacity={0.75}
+                opacity={0.78}
               />
             ))}
-            <circle
-              cx={mannequin.head.x}
-              cy={mannequin.head.y}
-              r={Math.max(18, Math.hypot(mannequin.neck.x - mannequin.head.x, mannequin.neck.y - mannequin.head.y) * 0.48)}
-              fill="rgba(79, 70, 229, 0.14)"
-              stroke="#4F46E5"
-              strokeWidth={2 / zoom}
-            />
+            {(() => {
+              const headRadius = Math.max(
+                18,
+                Math.hypot(mannequin.neck.x - mannequin.head.x, mannequin.neck.y - mannequin.head.y) * 0.48
+              );
+              return (
+                <g>
+                  <circle
+                    cx={mannequin.head.x}
+                    cy={mannequin.head.y}
+                    r={headRadius}
+                    fill="rgba(79, 70, 229, 0.14)"
+                    stroke="#4F46E5"
+                    strokeWidth={2 / zoom}
+                  />
+                  <line
+                    x1={mannequin.head.x - headRadius * 0.75}
+                    y1={mannequin.head.y + headRadius * 0.1}
+                    x2={mannequin.head.x + headRadius * 0.75}
+                    y2={mannequin.head.y + headRadius * 0.1}
+                    stroke="#4F46E5"
+                    strokeWidth={1.2 / zoom}
+                    strokeDasharray={`${3 / zoom} ${3 / zoom}`}
+                    opacity={0.65}
+                  />
+                </g>
+              );
+            })()}
             {!isDrawing &&
+              !mannequinLocked &&
               (Object.keys(mannequin) as Array<keyof MannequinJoints>).map((jointKey) => {
                 const pt = mannequin[jointKey];
+                const isPelvis = jointKey === 'pelvis';
                 return (
                   <circle
                     key={jointKey}
                     cx={pt.x}
                     cy={pt.y}
-                    r={7 / zoom}
-                    fill="#FFFFFF"
-                    stroke="#4F46E5"
-                    strokeWidth={2.5 / zoom}
+                    r={(isPelvis ? 9 : 6.5) / zoom}
+                    fill={isPelvis ? '#4F46E5' : '#FFFFFF'}
+                    stroke={isPelvis ? '#FFFFFF' : '#4F46E5'}
+                    strokeWidth={2.2 / zoom}
                     className="pointer-events-auto cursor-grab active:cursor-grabbing"
                     onPointerDown={(e) => {
                       const initJoint = { ...pt };
                       const baseMannequin = mannequin;
                       startDrag(e, (dx, dy) =>
-                        onUpdateMannequin({
-                          ...baseMannequin,
-                          [jointKey]: {
+                        onUpdateMannequin(
+                          moveMannequinJoint(baseMannequin, jointKey, {
                             x: initJoint.x + dx,
                             y: initJoint.y + dy,
-                          },
-                        })
+                          })
+                        )
                       );
                     }}
                   />

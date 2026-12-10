@@ -13,6 +13,28 @@
     width: 100%;
     font-family: var(--font-sans);
     overscroll-behavior: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  *, *::before, *::after {
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  input, textarea, [contenteditable="true"] {
+    user-select: text;
+    -webkit-user-select: text;
+    -webkit-touch-callout: default;
+  }
+
+  img, svg, a, button {
+    -webkit-user-drag: none;
+    touch-action: manipulation;
   }
 
   h1, h2, h3, .font-display {

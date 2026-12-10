@@ -35,10 +35,10 @@ interface ExportModalProps {
 }
 
 const CANVAS_PRESETS = [
-  { label: 'Página Manga B4 (900 × 1260)', width: 900, height: 1260 },
-  { label: 'Ilustración 4K-Ready (1600 × 1200)', width: 1600, height: 1200 },
-  { label: 'Ilustración HD (1280 × 720)', width: 1280, height: 720 },
-  { label: 'Cuadrado (1000 × 1000)', width: 1000, height: 1000 },
+  { label: 'Página Manga B4 HD (1600 × 2240)', width: 1600, height: 2240 },
+  { label: 'Ilustración Alta Res. (2400 × 1800)', width: 2400, height: 1800 },
+  { label: 'Ilustración Full HD (1920 × 1080)', width: 1920, height: 1080 },
+  { label: 'Cuadrado HD (1600 × 1600)', width: 1600, height: 1600 },
 ];
 
 export const ExportModal: React.FC<ExportModalProps> = ({

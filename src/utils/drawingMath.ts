@@ -1,4 +1,4 @@
-import type { GuideType, Point, ToolId } from '../types/studio';
+import type { BrushSettings, GuideType, Point, ToolId } from '../types/studio';
 
 /**
  * Converts a viewport client coordinate into canvas space, accounting for
@@ -114,9 +114,10 @@ export function computeStrokeWidth(
     case 'whiteink':
       return Math.max(0.8, baseSize * (0.45 + p * 0.85));
     case 'bluepencil':
-      return Math.max(1, baseSize * (0.55 + p * 0.5) * (1 + tiltMag * 0.65));
+      return Math.max(0.95, baseSize * (0.52 + p * 0.48) * (1 + tiltMag * 1.1));
     case 'mechpencil':
-      return Math.max(0.65, baseSize * 0.42 * (0.65 + p * 0.55));
+      // 0.5mm mechanical pencil keeps a narrow uniform polymer lead even with tilt or heavy pressure
+      return Math.max(0.65, baseSize * 0.38 * (0.78 + p * 0.28));
     case 'calligraphy':
       return Math.max(1.2, baseSize * (0.5 + p * 0.8) * (1 + tiltMag * 0.45));
     case 'watercolor':
@@ -126,7 +127,7 @@ export function computeStrokeWidth(
     case 'airbrush':
       return Math.max(4, baseSize * (0.8 + p * 0.9));
     case 'pencil':
-      return Math.max(1, baseSize * (0.55 + p * 0.55) * (1 + tiltMag * 0.5));
+      return Math.max(0.9, baseSize * (0.48 + p * 0.56) * (1 + tiltMag * 1.15));
     case 'smudge':
       return Math.max(4, baseSize * (0.65 + p * 0.65));
     case 'brush':
@@ -149,9 +150,9 @@ export function computeStrokeOpacity(
   const clampedBase = Math.max(0.02, Math.min(1, baseOpacity));
   if (!pressureEnabled) return clampedBase;
   const p = Math.max(0.1, Math.min(1, pressure));
-  if (tool === 'pencil') return clampedBase * (0.45 + p * 0.55);
-  if (tool === 'bluepencil') return clampedBase * (0.32 + p * 0.48);
-  if (tool === 'mechpencil') return clampedBase * (0.52 + p * 0.48);
+  if (tool === 'pencil') return clampedBase * (0.38 + p * 0.62);
+  if (tool === 'bluepencil') return clampedBase * (0.32 + p * 0.52);
+  if (tool === 'mechpencil') return clampedBase * (0.58 + p * 0.42);
   if (tool === 'watercolor') return clampedBase * (0.28 + p * 0.45);
   if (tool === 'marker') return clampedBase * 0.68;
   if (tool === 'airbrush') return clampedBase * (0.18 + p * 0.42);
@@ -200,23 +201,24 @@ export function computeSymmetryPoints(
   canvasWidth: number,
   canvasHeight: number,
   guideType: GuideType,
-  radialAxes = 6
+  radialAxes = 6,
+  center?: { x: number; y: number }
 ): Point[] {
-  const cx = canvasWidth / 2;
-  const cy = canvasHeight / 2;
+  const cx = center?.x ?? canvasWidth / 2;
+  const cy = center?.y ?? canvasHeight / 2;
 
   if (guideType === 'symmetry-v') {
-    return [pt, { ...pt, x: canvasWidth - pt.x }];
+    return [pt, { ...pt, x: 2 * cx - pt.x }];
   }
   if (guideType === 'symmetry-h') {
-    return [pt, { ...pt, y: canvasHeight - pt.y }];
+    return [pt, { ...pt, y: 2 * cy - pt.y }];
   }
   if (guideType === 'symmetry-quad') {
     return [
       pt,
-      { ...pt, x: canvasWidth - pt.x },
-      { ...pt, y: canvasHeight - pt.y },
-      { ...pt, x: canvasWidth - pt.x, y: canvasHeight - pt.y },
+      { ...pt, x: 2 * cx - pt.x },
+      { ...pt, y: 2 * cy - pt.y },
+      { ...pt, x: 2 * cx - pt.x, y: 2 * cy - pt.y },
     ];
   }
   if (guideType === 'symmetry-radial') {
@@ -350,6 +352,40 @@ export function rgbToHex(r: number, g: number, b: number): string {
       .toString(16)
       .padStart(2, '0');
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`.toUpperCase();
+}
+
+/**
+ * Composites a source RGBA pixel onto an ImageData buffer at byte offset `i`
+ * using Porter-Duff source-over blending (respecting optional alphaLock).
+ */
+export function blendRgbaPixelSourceOver(
+  data: Uint8ClampedArray,
+  i: number,
+  sr: number,
+  sg: number,
+  sb: number,
+  saByte: number,
+  alphaLock = false
+): void {
+  if (alphaLock && data[i + 3] === 0) return;
+  const sa = Math.max(0, Math.min(1, saByte / 255));
+  if (sa <= 0) return;
+  if (sa >= 0.999 && !alphaLock) {
+    data[i] = sr;
+    data[i + 1] = sg;
+    data[i + 2] = sb;
+    data[i + 3] = 255;
+    return;
+  }
+  const da = data[i + 3] / 255;
+  const outA = sa + da * (1 - sa);
+  if (outA <= 0) return;
+  data[i] = Math.round((sr * sa + data[i] * da * (1 - sa)) / outA);
+  data[i + 1] = Math.round((sg * sa + data[i + 1] * da * (1 - sa)) / outA);
+  data[i + 2] = Math.round((sb * sa + data[i + 2] * da * (1 - sa)) / outA);
+  if (!alphaLock) {
+    data[i + 3] = Math.round(outA * 255);
+  }
 }
 
 /**
@@ -611,3 +647,176 @@ export function computeMagicWandMask(
   }
   return frontier;
 }
+
+export const TOOL_DEFAULT_BRUSH_PRESETS: Partial<Record<ToolId, Partial<BrushSettings>>> = {
+  pencil: {
+    size: 6,
+    opacity: 0.92,
+    pressureEnabled: true,
+    pressureGamma: 1.0,
+    taperEnabled: false,
+    strokePattern: 'solid',
+  },
+  bluepencil: {
+    size: 7,
+    opacity: 0.85,
+    pressureEnabled: true,
+    pressureGamma: 1.0,
+    taperEnabled: false,
+    strokePattern: 'solid',
+  },
+  mechpencil: {
+    size: 5,
+    opacity: 0.95,
+    pressureEnabled: true,
+    pressureGamma: 0.95,
+    taperEnabled: false,
+    strokePattern: 'solid',
+  },
+  gpen: {
+    size: 8,
+    opacity: 1,
+    pressureEnabled: true,
+    pressureGamma: 1.0,
+    taperEnabled: true,
+    taperStart: 20,
+    taperEnd: 72,
+    strokePattern: 'solid',
+  },
+  marupen: {
+    size: 6,
+    opacity: 1,
+    pressureEnabled: true,
+    pressureGamma: 1.05,
+    taperEnabled: true,
+    taperStart: 20,
+    taperEnd: 75,
+    strokePattern: 'solid',
+  },
+  kabura: {
+    size: 7,
+    opacity: 1,
+    pressureEnabled: true,
+    pressureGamma: 1.0,
+    taperEnabled: true,
+    taperStart: 12,
+    taperEnd: 50,
+    strokePattern: 'solid',
+  },
+  schoolpen: {
+    size: 7,
+    opacity: 1,
+    pressureEnabled: true,
+    pressureGamma: 1.0,
+    taperEnabled: true,
+    taperStart: 15,
+    taperEnd: 60,
+    strokePattern: 'solid',
+  },
+  fudepen: {
+    size: 14,
+    opacity: 1,
+    pressureEnabled: true,
+    pressureGamma: 1.1,
+    taperEnabled: true,
+    taperStart: 24,
+    taperEnd: 85,
+    strokePattern: 'solid',
+  },
+  millipen: {
+    size: 5,
+    opacity: 1,
+    pressureEnabled: false,
+    pressureGamma: 1.0,
+    taperEnabled: false,
+    strokePattern: 'solid',
+  },
+  whiteink: {
+    size: 10,
+    opacity: 1,
+    pressureEnabled: true,
+    pressureGamma: 1.0,
+    taperEnabled: true,
+    taperStart: 15,
+    taperEnd: 60,
+    strokePattern: 'solid',
+  },
+  brush: {
+    size: 14,
+    opacity: 1,
+    pressureEnabled: true,
+    pressureGamma: 1.0,
+    taperEnabled: true,
+    taperStart: 18,
+    taperEnd: 68,
+    strokePattern: 'solid',
+  },
+  watercolor: {
+    size: 28,
+    opacity: 0.72,
+    pressureEnabled: true,
+    pressureGamma: 0.9,
+    taperEnabled: false,
+    strokePattern: 'solid',
+  },
+  marker: {
+    size: 22,
+    opacity: 0.85,
+    pressureEnabled: true,
+    pressureGamma: 1.0,
+    taperEnabled: false,
+    strokePattern: 'solid',
+  },
+  airbrush: {
+    size: 36,
+    opacity: 0.55,
+    pressureEnabled: true,
+    pressureGamma: 0.95,
+    taperEnabled: false,
+    strokePattern: 'solid',
+  },
+  calligraphy: {
+    size: 14,
+    opacity: 1,
+    pressureEnabled: true,
+    pressureGamma: 1.0,
+    taperEnabled: true,
+    taperStart: 18,
+    taperEnd: 72,
+    strokePattern: 'solid',
+  },
+  smudge: {
+    size: 24,
+    opacity: 0.85,
+    pressureEnabled: true,
+    pressureGamma: 1.0,
+    taperEnabled: false,
+    strokePattern: 'solid',
+  },
+  eraser: {
+    size: 28,
+    opacity: 1,
+    pressureEnabled: false,
+    pressureGamma: 1.0,
+    taperEnabled: false,
+    strokePattern: 'solid',
+  },
+  screentone: {
+    size: 22,
+    opacity: 1,
+    strokePattern: 'solid',
+  },
+  line: { size: 4, opacity: 1, strokePattern: 'solid' },
+  rect: { size: 4, opacity: 1, strokePattern: 'solid' },
+  circle: { size: 4, opacity: 1, strokePattern: 'solid' },
+  polygon: { size: 4, opacity: 1, strokePattern: 'solid' },
+  curve: { size: 4, opacity: 1, strokePattern: 'solid' },
+  focusLines: { size: 3, opacity: 1, strokePattern: 'solid' },
+  speedLines: { size: 3, opacity: 1, strokePattern: 'solid' },
+};
+
+export function getToolDefaultBrushPatch(tool: ToolId): Partial<BrushSettings> | null {
+  const preset = TOOL_DEFAULT_BRUSH_PRESETS[tool];
+  return preset ? { ...preset } : null;
+}
+

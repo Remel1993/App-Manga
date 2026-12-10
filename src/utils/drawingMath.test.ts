@@ -9,6 +9,7 @@ import {
   extractDominantColors,
   floodFillPixels,
   generatePolygonVertices,
+  getToolDefaultBrushPatch,
   hexToRgba,
   isPointInPolygon,
   rgbToHex,
@@ -109,6 +110,16 @@ test('computeSymmetryPoints generates mirrored and radial mandala coordinates', 
   for (const p of radial) {
     assert.ok(Math.abs(Math.hypot(p.x - 400, p.y - 300) - 100) < 1e-6);
   }
+
+  // Custom movable symmetry center
+  const customMir = computeSymmetryPoints({ x: 250, y: 120, pressure: 0.5 }, 800, 600, 'symmetry-quad', 6, {
+    x: 200,
+    y: 100,
+  });
+  assert.equal(customMir[1].x, 150);
+  assert.equal(customMir[2].y, 80);
+  assert.equal(customMir[3].x, 150);
+  assert.equal(customMir[3].y, 80);
 });
 
 test('isPointInPolygon accurately classifies inside and outside lasso polygon points', () => {
@@ -234,4 +245,22 @@ test('computeMagicWandMask selects contiguous matching area and respects dilatio
   for (let i = 0; i < expandedMask.length; i++) expandedCount += expandedMask[i];
   assert.ok(expandedCount > 9);
 });
+
+test('getToolDefaultBrushPatch returns calibrated defaults per tool and null for non-stroke tools', () => {
+  const mech = getToolDefaultBrushPatch('mechpencil');
+  const pencil = getToolDefaultBrushPatch('pencil');
+  const gpen = getToolDefaultBrushPatch('gpen');
+  const eraser = getToolDefaultBrushPatch('eraser');
+  const millipen = getToolDefaultBrushPatch('millipen');
+  const pan = getToolDefaultBrushPatch('pan');
+
+  assert.ok(mech && pencil && gpen && eraser && millipen);
+  assert.ok((mech.size ?? 0) < (gpen.size ?? 0));
+  assert.ok((eraser.size ?? 0) > (pencil.size ?? 0));
+  assert.equal(gpen.taperEnabled, true);
+  assert.equal(millipen.pressureEnabled, false);
+  assert.equal(eraser.opacity, 1);
+  assert.equal(pan, null);
+});
+
 

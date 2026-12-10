@@ -363,11 +363,10 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
 
                   <button
                     type="button"
-                    disabled={layers.length <= 1}
                     onClick={() => onDeleteLayer(layer.id)}
-                    aria-label={`Eliminar ${layer.name}`}
-                    title="Eliminar capa"
-                    className="w-7 h-7 rounded flex items-center justify-center text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-30 shrink-0"
+                    aria-label={layers.length <= 1 ? `Borrar contenido de ${layer.name}` : `Eliminar ${layer.name}`}
+                    title={layers.length <= 1 ? 'Borrar contenido de capa' : 'Eliminar capa'}
+                    className="w-7 h-7 rounded flex items-center justify-center text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 shrink-0"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>

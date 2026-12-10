@@ -123,3 +123,23 @@ test('two-finger twist keeps rotation locked below 10 deg deadzone and rotates p
   assert.ok(typeof bigTwist.nextRotation === 'number' && Math.abs(bigTwist.nextRotation) > 20);
 });
 
+test('two-finger pinch anchors zoom at the pinch midpoint relative to viewportCenter', () => {
+  const state = createTouchGestureState();
+  const viewportCenter = { x: 500, y: 400 };
+  // Pinch centered off-center at (200, 160)
+  handleTouchPointerDown(state, 1, 150, 160, 1, { x: 0, y: 0 }, 7000, 0);
+  handleTouchPointerDown(state, 2, 250, 160, 1, { x: 0, y: 0 }, 7010, 0);
+
+  // Spread fingers symmetrically 2x around (200, 160) -> midpoint stays (200, 160), zoom becomes 2
+  handleTouchPointerMove(state, 1, 100, 160, viewportCenter);
+  const res = handleTouchPointerMove(state, 2, 300, 160, viewportCenter);
+  assert.equal(res.handledPinch, true);
+  assert.equal(res.nextZoom, 2);
+
+  // Canvas point under (200, 160) before zoom=1, pan=(0,0) was (-300, -240) from canvas center.
+  // After zoom=2, pan must equal (dx - dx*2) = (+300, +240) so (-300*2 + 300 = -300 = dx).
+  assert.ok(Math.abs((res.nextPan?.x ?? 0) - 300) < 1e-6);
+  assert.ok(Math.abs((res.nextPan?.y ?? 0) - 240) < 1e-6);
+});
+
+

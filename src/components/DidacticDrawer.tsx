@@ -8,16 +8,22 @@ import {
   Eye,
   EyeOff,
   Image as ImageIcon,
+  Lock,
   Palette,
   PersonStanding,
+  RotateCcw,
   Sliders,
   Trash2,
+  Unlock,
   Upload,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type {
   DailyChallengeProgress,
   ExerciseId,
+  OverlayGuideTransform,
   ProportionGuideType,
   ToolId,
   TracingConfig,
@@ -36,15 +42,24 @@ interface DidacticDrawerProps {
   onClose: () => void;
   proportionGuide: ProportionGuideType;
   proportionOpacity: number;
+  proportionTransform: OverlayGuideTransform;
   onChangeProportionGuide: (g: ProportionGuideType) => void;
   onChangeProportionOpacity: (o: number) => void;
+  onUpdateProportionTransform: (next: OverlayGuideTransform) => void;
+  onResetProportionTransform: () => void;
   showMannequin: boolean;
   mannequinOpacity: number;
+  mannequinLocked: boolean;
   onToggleMannequin: (show: boolean) => void;
+  onToggleMannequinLock: () => void;
   onChangeMannequinOpacity: (o: number) => void;
+  onScaleMannequin: (factor: number) => void;
   onApplyMannequinPose: (poseKey: string) => void;
   exerciseId: ExerciseId;
+  exerciseTransform: OverlayGuideTransform;
   onChangeExercise: (id: ExerciseId) => void;
+  onUpdateExerciseTransform: (next: OverlayGuideTransform) => void;
+  onResetExerciseTransform: () => void;
   tracing: TracingConfig;
   onUpdateTracing: (patch: Partial<TracingConfig>) => void;
   onUploadTracingImage: (file: File) => void;
@@ -59,15 +74,24 @@ export const DidacticDrawer: React.FC<DidacticDrawerProps> = ({
   onClose,
   proportionGuide,
   proportionOpacity,
+  proportionTransform,
   onChangeProportionGuide,
   onChangeProportionOpacity,
+  onUpdateProportionTransform,
+  onResetProportionTransform,
   showMannequin,
   mannequinOpacity,
+  mannequinLocked,
   onToggleMannequin,
+  onToggleMannequinLock,
   onChangeMannequinOpacity,
+  onScaleMannequin,
   onApplyMannequinPose,
   exerciseId,
+  exerciseTransform,
   onChangeExercise,
+  onUpdateExerciseTransform,
+  onResetExerciseTransform,
   tracing,
   onUpdateTracing,
   onUploadTracingImage,
@@ -250,8 +274,22 @@ export const DidacticDrawer: React.FC<DidacticDrawerProps> = ({
 
             {/* Guided Practice Exercises */}
             <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
-              <div className="font-semibold text-neutral-800 dark:text-neutral-200">
-                Ejercicios de práctica guiados (plantillas)
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-neutral-800 dark:text-neutral-200">
+                  Ejercicios de práctica guiados (plantillas)
+                </span>
+                {(proportionGuide !== 'none' || exerciseId !== 'none') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangeProportionGuide('none');
+                      onChangeExercise('none');
+                    }}
+                    className="text-[11px] font-medium text-red-600 hover:underline shrink-0"
+                  >
+                    Limpiar guías
+                  </button>
+                )}
               </div>
               <div className="grid grid-cols-2 gap-2">
                 {(
@@ -277,6 +315,71 @@ export const DidacticDrawer: React.FC<DidacticDrawerProps> = ({
                   </button>
                 ))}
               </div>
+
+              {exerciseId !== 'none' && (
+                <div className="space-y-2 pt-1">
+                  <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                    Arrastra el círculo central o las esquinas sobre el lienzo para mover, escalar o rotar la plantilla.
+                  </p>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateExerciseTransform({
+                          ...exerciseTransform,
+                          locked: !exerciseTransform.locked,
+                        })
+                      }
+                      aria-pressed={exerciseTransform.locked}
+                      className={`flex-1 min-h-[34px] px-2.5 py-1 rounded-lg border font-medium inline-flex items-center justify-center gap-1.5 transition-colors ${
+                        exerciseTransform.locked
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                      }`}
+                    >
+                      {exerciseTransform.locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                      <span>{exerciseTransform.locked ? 'Fijada (dibujar encima)' : 'Movible'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateExerciseTransform({
+                          ...exerciseTransform,
+                          scale: Math.max(0.25, Number((exerciseTransform.scale * 0.88).toFixed(2))),
+                        })
+                      }
+                      aria-label="Reducir plantilla"
+                      title="Reducir tamaño"
+                      className="w-8 h-8 rounded-lg border border-neutral-300 dark:border-neutral-700 flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                    >
+                      <ZoomOut className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateExerciseTransform({
+                          ...exerciseTransform,
+                          scale: Math.min(4.0, Number((exerciseTransform.scale * 1.12).toFixed(2))),
+                        })
+                      }
+                      aria-label="Agrandar plantilla"
+                      title="Aumentar tamaño"
+                      className="w-8 h-8 rounded-lg border border-neutral-300 dark:border-neutral-700 flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                    >
+                      <ZoomIn className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onResetExerciseTransform}
+                      aria-label="Centrar plantilla"
+                      title="Centrar y restablecer"
+                      className="w-8 h-8 rounded-lg border border-neutral-300 dark:border-neutral-700 flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -315,46 +418,145 @@ export const DidacticDrawer: React.FC<DidacticDrawerProps> = ({
               </div>
 
               {proportionGuide !== 'none' && (
-                <div>
-                  <div className="flex justify-between mb-1">
-                    <span>Opacidad de guía</span>
-                    <span className="font-mono">{Math.round(proportionOpacity * 100)}%</span>
+                <div className="space-y-2.5">
+                  <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                    Arrastra el círculo central o los bordes sobre el lienzo para mover, escalar o rotar la guía.
+                  </p>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateProportionTransform({
+                          ...proportionTransform,
+                          locked: !proportionTransform.locked,
+                        })
+                      }
+                      aria-pressed={proportionTransform.locked}
+                      className={`flex-1 min-h-[34px] px-2.5 py-1 rounded-lg border font-medium inline-flex items-center justify-center gap-1.5 transition-colors ${
+                        proportionTransform.locked
+                          ? 'bg-sky-600 text-white border-sky-600'
+                          : 'border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                      }`}
+                    >
+                      {proportionTransform.locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                      <span>{proportionTransform.locked ? 'Fijada (dibujar encima)' : 'Movible'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateProportionTransform({
+                          ...proportionTransform,
+                          scale: Math.max(0.25, Number((proportionTransform.scale * 0.88).toFixed(2))),
+                        })
+                      }
+                      aria-label="Reducir guía"
+                      title="Reducir tamaño"
+                      className="w-8 h-8 rounded-lg border border-neutral-300 dark:border-neutral-700 flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                    >
+                      <ZoomOut className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateProportionTransform({
+                          ...proportionTransform,
+                          scale: Math.min(4.0, Number((proportionTransform.scale * 1.12).toFixed(2))),
+                        })
+                      }
+                      aria-label="Agrandar guía"
+                      title="Aumentar tamaño"
+                      className="w-8 h-8 rounded-lg border border-neutral-300 dark:border-neutral-700 flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                    >
+                      <ZoomIn className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onResetProportionTransform}
+                      aria-label="Centrar guía"
+                      title="Centrar y restablecer"
+                      className="w-8 h-8 rounded-lg border border-neutral-300 dark:border-neutral-700 flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    </button>
                   </div>
-                  <input
-                    type="range"
-                    min={15}
-                    max={100}
-                    value={Math.round(proportionOpacity * 100)}
-                    onChange={(e) => onChangeProportionOpacity(Number(e.target.value) / 100)}
-                    className="w-full accent-sky-600"
-                  />
+
+                  <div>
+                    <div className="flex justify-between mb-1">
+                      <span>Opacidad de guía</span>
+                      <span className="font-mono">{Math.round(proportionOpacity * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={15}
+                      max={100}
+                      value={Math.round(proportionOpacity * 100)}
+                      onChange={(e) => onChangeProportionOpacity(Number(e.target.value) / 100)}
+                      className="w-full accent-sky-600"
+                    />
+                  </div>
                 </div>
               )}
             </div>
 
             {/* 2D Posable Mannequin */}
             <div className="pt-4 border-t border-neutral-200 dark:border-neutral-800 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-start justify-between gap-2">
                 <div>
                   <h3 className="font-semibold text-sm text-neutral-900 dark:text-neutral-100">
                     Maniquí 2D posable
                   </h3>
                   <p className="text-neutral-500 dark:text-neutral-400">
-                    Arrastra las articulaciones blancas directamente sobre el lienzo.
+                    Arrastra la pelvis (azul) para mover todo el cuerpo; manos y pies flexionan con proporciones fijas.
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => onToggleMannequin(!showMannequin)}
-                  className={`min-h-[36px] px-3 py-1.5 rounded-lg font-medium transition-colors ${
+                  className={`min-h-[36px] px-3 py-1.5 rounded-lg font-medium shrink-0 transition-colors ${
                     showMannequin
                       ? 'bg-indigo-600 text-white'
                       : 'border border-neutral-300 dark:border-neutral-700'
                   }`}
                 >
-                  {showMannequin ? 'Visible' : 'Activar'}
+                  {showMannequin ? 'Ocultar' : 'Activar'}
                 </button>
               </div>
+
+              {showMannequin && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onToggleMannequinLock}
+                    aria-pressed={mannequinLocked}
+                    className={`flex-1 min-h-[36px] px-2.5 py-1.5 rounded-lg border font-medium inline-flex items-center justify-center gap-1.5 transition-colors ${
+                      mannequinLocked
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                    }`}
+                  >
+                    {mannequinLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                    <span>{mannequinLocked ? 'Pose fijada (listo para dibujar)' : 'Fijar pose para dibujar'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onScaleMannequin(0.9)}
+                    title="Reducir tamaño del maniquí"
+                    aria-label="Reducir maniquí"
+                    className="w-9 h-9 rounded-lg border border-neutral-300 dark:border-neutral-700 flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                  >
+                    <ZoomOut className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onScaleMannequin(1.1)}
+                    title="Aumentar tamaño del maniquí"
+                    aria-label="Agrandar maniquí"
+                    className="w-9 h-9 rounded-lg border border-neutral-300 dark:border-neutral-700 flex items-center justify-center hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                  >
+                    <ZoomIn className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-2">
                 {Object.entries(MANNEQUIN_POSES).map(([key, pose]) => (
