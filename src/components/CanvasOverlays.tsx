@@ -52,7 +52,8 @@ interface CanvasOverlaysProps {
   transformBox?: TransformBoxInfo | null;
   onTransformHandleDown?: (mode: TransformHandleMode, e: React.PointerEvent) => void;
   cancelDragRef?: React.MutableRefObject<(() => void) | null>;
-  onOverlayDragActiveChange?: (active: boolean) => void;
+  canStartDrag?: (e: React.PointerEvent) => boolean;
+  onOverlayDragActiveChange?: (active: boolean, pointerId?: number, pointerType?: string) => void;
 }
 
 const MANNEQUIN_BONES: Array<[keyof MannequinJoints, keyof MannequinJoints]> = [
@@ -106,6 +107,7 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
   transformBox,
   onTransformHandleDown,
   cancelDragRef,
+  canStartDrag,
   onOverlayDragActiveChange,
 }) => {
   const activeDragRef = useRef<{ pointerId: number; cleanup: () => void } | null>(null);
@@ -128,11 +130,18 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
   ) => {
     e.stopPropagation();
     e.preventDefault();
+    if (e.pointerType === 'mouse' && e.button !== 0) {
+      return;
+    }
     if (activeDragRef.current !== null) {
+      return;
+    }
+    if (canStartDrag && !canStartDrag(e)) {
       return;
     }
 
     const activePointerId = e.pointerId;
+    const activePointerType = e.pointerType;
     const target = e.currentTarget as Element;
     try {
       target.setPointerCapture?.(activePointerId);
@@ -180,7 +189,7 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
     };
 
     activeDragRef.current = { pointerId: activePointerId, cleanup };
-    onOverlayDragActiveChange?.(true);
+    onOverlayDragActiveChange?.(true, activePointerId, activePointerType);
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
     window.addEventListener('pointercancel', handleUp);
@@ -247,7 +256,8 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
               stroke={accentHex}
               strokeWidth={1.3 * inv}
               strokeDasharray={`${5 * inv} ${4 * inv}`}
-              className="pointer-events-auto cursor-move"
+              style={{ touchAction: 'none' }}
+              className="pointer-events-auto touch-none cursor-move"
               onPointerDown={(e) => {
                 const initX = tr.x;
                 const initY = tr.y;
@@ -264,7 +274,8 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
 
             {/* Center Move Handle */}
             <g
-              className="pointer-events-auto cursor-move"
+              style={{ touchAction: 'none' }}
+              className="pointer-events-auto touch-none cursor-move"
               onPointerDown={(e) => {
                 const initX = tr.x;
                 const initY = tr.y;
@@ -278,6 +289,7 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
                 );
               }}
             >
+              <circle cx={0} cy={0} r={18 * inv} fill="transparent" />
               <circle
                 cx={0}
                 cy={0}
@@ -299,14 +311,9 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
               stroke={accentHex}
               strokeWidth={1.5 * inv}
             />
-            <circle
-              cx={0}
-              cy={rotHandleY}
-              r={8 * inv}
-              fill="#10B981"
-              stroke="#FFFFFF"
-              strokeWidth={2 * inv}
-              className="pointer-events-auto cursor-grab active:cursor-grabbing"
+            <g
+              style={{ touchAction: 'none' }}
+              className="pointer-events-auto touch-none cursor-grab active:cursor-grabbing"
               onPointerDown={(e) => {
                 const base = tr;
                 const rad = (tr.rotationDeg * Math.PI) / 180;
@@ -322,19 +329,22 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
                   onUpdate({ ...base, rotationDeg: nextDeg });
                 });
               }}
-            />
+            >
+              <circle cx={0} cy={rotHandleY} r={18 * inv} fill="transparent" />
+              <circle
+                cx={0}
+                cy={rotHandleY}
+                r={8 * inv}
+                fill="#10B981"
+                stroke="#FFFFFF"
+                strokeWidth={2 * inv}
+              />
+            </g>
 
             {/* Bottom-Right Scale Handle */}
-            <rect
-              x={hw - 7.5 * inv}
-              y={hh - 7.5 * inv}
-              width={15 * inv}
-              height={15 * inv}
-              rx={3 * inv}
-              fill="#FFFFFF"
-              stroke={accentHex}
-              strokeWidth={2 * inv}
-              className="pointer-events-auto cursor-nwse-resize"
+            <g
+              style={{ touchAction: 'none' }}
+              className="pointer-events-auto touch-none cursor-nwse-resize"
               onPointerDown={(e) => {
                 const base = tr;
                 const rad = (tr.rotationDeg * Math.PI) / 180;
@@ -352,7 +362,25 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
                   onUpdate({ ...base, scale: nextScale });
                 });
               }}
-            />
+            >
+              <rect
+                x={hw - 15 * inv}
+                y={hh - 15 * inv}
+                width={30 * inv}
+                height={30 * inv}
+                fill="transparent"
+              />
+              <rect
+                x={hw - 7.5 * inv}
+                y={hh - 7.5 * inv}
+                width={15 * inv}
+                height={15 * inv}
+                rx={3 * inv}
+                fill="#FFFFFF"
+                stroke={accentHex}
+                strokeWidth={2 * inv}
+              />
+            </g>
           </g>
         )}
       </g>
@@ -847,13 +875,31 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
         {/* 2D Posable Mannequin */}
         {showMannequin && (
           <g opacity={mannequinOpacity}>
-            {/* Anatomical Ribcage & Pelvis guides */}
+            {/* Anatomical Ribcage & Pelvis guides (drag torso/pelvis to translate whole mannequin) */}
             <polygon
               points={`${mannequin.lShoulder.x},${mannequin.lShoulder.y} ${mannequin.rShoulder.x},${mannequin.rShoulder.y} ${(mannequin.rHip.x + mannequin.pelvis.x) / 2},${(mannequin.rHip.y + mannequin.neck.y) / 2} ${(mannequin.lHip.x + mannequin.pelvis.x) / 2},${(mannequin.lHip.y + mannequin.neck.y) / 2}`}
               fill="rgba(79, 70, 229, 0.08)"
               stroke="#4F46E5"
               strokeWidth={1.5 / zoom}
               strokeLinejoin="round"
+              style={!isDrawing && !mannequinLocked ? { touchAction: 'none' } : undefined}
+              className={!isDrawing && !mannequinLocked ? 'pointer-events-auto touch-none cursor-move' : undefined}
+              onPointerDown={
+                !isDrawing && !mannequinLocked
+                  ? (e) => {
+                      const initPelvis = { ...mannequin.pelvis };
+                      const baseMannequin = mannequin;
+                      startDrag(e, (dx, dy) =>
+                        onUpdateMannequin(
+                          moveMannequinJoint(baseMannequin, 'pelvis', {
+                            x: initPelvis.x + dx,
+                            y: initPelvis.y + dy,
+                          })
+                        )
+                      );
+                    }
+                  : undefined
+              }
             />
             <polygon
               points={`${mannequin.lHip.x},${mannequin.lHip.y} ${mannequin.rHip.x},${mannequin.rHip.y} ${mannequin.pelvis.x},${mannequin.pelvis.y + 8}`}
@@ -861,6 +907,24 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
               stroke="#4F46E5"
               strokeWidth={1.5 / zoom}
               strokeLinejoin="round"
+              style={!isDrawing && !mannequinLocked ? { touchAction: 'none' } : undefined}
+              className={!isDrawing && !mannequinLocked ? 'pointer-events-auto touch-none cursor-move' : undefined}
+              onPointerDown={
+                !isDrawing && !mannequinLocked
+                  ? (e) => {
+                      const initPelvis = { ...mannequin.pelvis };
+                      const baseMannequin = mannequin;
+                      startDrag(e, (dx, dy) =>
+                        onUpdateMannequin(
+                          moveMannequinJoint(baseMannequin, 'pelvis', {
+                            x: initPelvis.x + dx,
+                            y: initPelvis.y + dy,
+                          })
+                        )
+                      );
+                    }
+                  : undefined
+              }
             />
             {MANNEQUIN_BONES.map(([a, b]) => (
               <line
@@ -889,6 +953,24 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
                     fill="rgba(79, 70, 229, 0.14)"
                     stroke="#4F46E5"
                     strokeWidth={2 / zoom}
+                    style={!isDrawing && !mannequinLocked ? { touchAction: 'none' } : undefined}
+                    className={!isDrawing && !mannequinLocked ? 'pointer-events-auto touch-none cursor-move' : undefined}
+                    onPointerDown={
+                      !isDrawing && !mannequinLocked
+                        ? (e) => {
+                            const initPelvis = { ...mannequin.pelvis };
+                            const baseMannequin = mannequin;
+                            startDrag(e, (dx, dy) =>
+                              onUpdateMannequin(
+                                moveMannequinJoint(baseMannequin, 'pelvis', {
+                                  x: initPelvis.x + dx,
+                                  y: initPelvis.y + dy,
+                                })
+                              )
+                            );
+                          }
+                        : undefined
+                    }
                   />
                   <line
                     x1={mannequin.head.x - headRadius * 0.75}
@@ -908,16 +990,12 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
               (Object.keys(mannequin) as Array<keyof MannequinJoints>).map((jointKey) => {
                 const pt = mannequin[jointKey];
                 const isPelvis = jointKey === 'pelvis';
+                const hitRadius = (isPelvis ? 18 : jointKey === 'head' ? 12 : 15) / zoom;
                 return (
-                  <circle
+                  <g
                     key={jointKey}
-                    cx={pt.x}
-                    cy={pt.y}
-                    r={(isPelvis ? 9 : 6.5) / zoom}
-                    fill={isPelvis ? '#4F46E5' : '#FFFFFF'}
-                    stroke={isPelvis ? '#FFFFFF' : '#4F46E5'}
-                    strokeWidth={2.2 / zoom}
-                    className="pointer-events-auto cursor-grab active:cursor-grabbing"
+                    style={{ touchAction: 'none' }}
+                    className="pointer-events-auto touch-none cursor-grab active:cursor-grabbing"
                     onPointerDown={(e) => {
                       const initJoint = { ...pt };
                       const baseMannequin = mannequin;
@@ -930,7 +1008,17 @@ export const CanvasOverlays: React.FC<CanvasOverlaysProps> = ({
                         )
                       );
                     }}
-                  />
+                  >
+                    <circle cx={pt.x} cy={pt.y} r={hitRadius} fill="transparent" />
+                    <circle
+                      cx={pt.x}
+                      cy={pt.y}
+                      r={(isPelvis ? 9 : 6.5) / zoom}
+                      fill={isPelvis ? '#4F46E5' : '#FFFFFF'}
+                      stroke={isPelvis ? '#FFFFFF' : '#4F46E5'}
+                      strokeWidth={2.2 / zoom}
+                    />
+                  </g>
                 );
               })}
           </g>

@@ -290,6 +290,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const captureTouchDownEventsRef = useRef<WeakSet<Event>>(new WeakSet());
   const cancelOverlayDragRef = useRef<(() => void) | null>(null);
   const overlayDragActiveRef = useRef<boolean>(false);
+  const overlayDragPointerIdRef = useRef<number | null>(null);
+  const overlayDragPointerTypeRef = useRef<string>('');
   const overlayTouchStartedRef = useRef<boolean>(false);
   const wheelViewRef = useRef({ zoom, pan, onChangeZoom, onChangePan });
   wheelViewRef.current = { zoom, pan, onChangeZoom, onChangePan };
@@ -339,6 +341,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     const el = viewportRef.current;
     if (!el) return;
     const onNativeWheel = (e: WheelEvent) => {
+      if (overlayDragActiveRef.current) {
+        e.preventDefault();
+        return;
+      }
       const { zoom: curZoom, pan: curPan, onChangeZoom: setZ, onChangePan: setP } = wheelViewRef.current;
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
@@ -401,6 +407,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     const onBlur = () => {
       touchGestureRef.current = createTouchGestureState();
       overlayTouchStartedRef.current = false;
+      overlayDragActiveRef.current = false;
+      overlayDragPointerIdRef.current = null;
+      overlayDragPointerTypeRef.current = '';
       cancelOverlayDragRef.current?.();
       if (strokeStateRef.current.active || strokeStateRef.current.panning) {
         rollbackRef.current();
@@ -868,6 +877,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const handleTransformHandleDown = (mode: TransformHandleMode, e: React.PointerEvent) => {
     const ft = floatingTransformRef.current;
     if (!ft) return;
+    overlayDragActiveRef.current = true;
+    overlayDragPointerIdRef.current = e.pointerId;
+    overlayDragPointerTypeRef.current = e.pointerType;
     const startPt = mapPointer(e.clientX, e.clientY, 0.5, e.pointerType);
     const initCx = ft.cx;
     const initCy = ft.cy;
@@ -900,6 +912,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     };
 
     const onUp = () => {
+      overlayDragActiveRef.current = false;
+      overlayDragPointerIdRef.current = null;
+      overlayDragPointerTypeRef.current = '';
+      overlayTouchStartedRef.current = false;
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
@@ -2369,17 +2385,26 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const handlePointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType !== 'touch') return;
     if ((e.target as HTMLElement | null)?.closest('[data-canvas-hud="true"]')) return;
+    if (overlayDragActiveRef.current) return;
 
     if (viewportRef.current) {
       const r = viewportRef.current.getBoundingClientRect();
       viewportRectRef.current = { left: r.left, top: r.top, width: r.width, height: r.height };
     }
-    if (
+    const isOverlayTarget =
       e.target instanceof Element &&
-      e.target.closest('[data-canvas-overlays="true"]') &&
-      e.target !== e.currentTarget
-    ) {
+      Boolean(e.target.closest('[data-canvas-overlays="true"]')) &&
+      e.target !== e.currentTarget;
+
+    if (isOverlayTarget) {
       overlayTouchStartedRef.current = true;
+      if (
+        touchGestureRef.current.pointers.size === 0 &&
+        !touchGestureRef.current.pinchActive &&
+        !touchGestureRef.current.suppressDrawingUntilAllUp
+      ) {
+        return;
+      }
     }
 
     captureTouchDownEventsRef.current.add(e.nativeEvent);
@@ -2406,11 +2431,26 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       viewportRectRef.current = { left: r.left, top: r.top, width: r.width, height: r.height };
     }
 
+    if (overlayDragActiveRef.current) {
+      return;
+    }
+
     // Palm rejection: ignore touch events while an active stylus/pen stroke is in progress
     if (
       e.pointerType === 'touch' &&
       strokeStateRef.current.active &&
       strokeStateRef.current.pointerType === 'pen'
+    ) {
+      return;
+    }
+
+    if (
+      e.pointerType === 'touch' &&
+      overlayTouchStartedRef.current &&
+      e.target instanceof Element &&
+      e.target.closest('[data-canvas-overlays="true"]') &&
+      e.target !== e.currentTarget &&
+      touchGestureRef.current.pointers.size === 0
     ) {
       return;
     }
@@ -2656,6 +2696,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   };
 
   const processPointerMove = (nativeEv: PointerEvent) => {
+    if (overlayDragActiveRef.current) {
+      if (brushRingRef.current) brushRingRef.current.style.opacity = '0';
+      return;
+    }
     if (
       nativeEv.pointerType === 'touch' &&
       strokeStateRef.current.active &&
@@ -2988,6 +3032,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   };
 
   const processPointerCancel = (nativeEv: PointerEvent) => {
+    if (overlayDragActiveRef.current && nativeEv.pointerId !== overlayDragPointerIdRef.current) {
+      return;
+    }
     if (
       nativeEv.pointerType === 'touch' &&
       strokeStateRef.current.active &&
@@ -2996,6 +3043,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       return;
     }
     if (nativeEv.pointerType === 'touch') {
+      if (!touchGestureRef.current.pointers.has(nativeEv.pointerId)) {
+        overlayTouchStartedRef.current = false;
+        return;
+      }
       const cancelRes = handleTouchPointerUpOrCancel(
         touchGestureRef.current,
         nativeEv.pointerId,
@@ -3016,6 +3067,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   };
 
   const processPointerUp = (nativeEv: PointerEvent) => {
+    if (overlayDragActiveRef.current && nativeEv.pointerId !== overlayDragPointerIdRef.current) {
+      return;
+    }
     if (
       nativeEv.pointerType === 'touch' &&
       strokeStateRef.current.active &&
@@ -3025,6 +3079,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
 
     if (nativeEv.pointerType === 'touch') {
+      if (!touchGestureRef.current.pointers.has(nativeEv.pointerId)) {
+        overlayTouchStartedRef.current = false;
+        return;
+      }
       const upRes = handleTouchPointerUpOrCancel(
         touchGestureRef.current,
         nativeEv.pointerId,
@@ -3378,6 +3436,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
+      onContextMenu={(e) => e.preventDefault()}
       onPointerLeave={() => {
         if (brushRingRef.current) brushRingRef.current.style.opacity = '0';
       }}
@@ -3471,8 +3530,25 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           transformBox={transformBox}
           onTransformHandleDown={handleTransformHandleDown}
           cancelDragRef={cancelOverlayDragRef}
-          onOverlayDragActiveChange={(active) => {
+          canStartDrag={(ev) => {
+            if (strokeStateRef.current.active || strokeStateRef.current.panning) return false;
+            if (
+              ev.pointerType === 'touch' &&
+              (touchGestureRef.current.pinchActive ||
+                touchGestureRef.current.suppressDrawingUntilAllUp ||
+                touchGestureRef.current.pointers.size >= 1)
+            ) {
+              return false;
+            }
+            return true;
+          }}
+          onOverlayDragActiveChange={(active, pointerId, pointerType) => {
             overlayDragActiveRef.current = active;
+            overlayDragPointerIdRef.current = active ? (pointerId ?? null) : null;
+            overlayDragPointerTypeRef.current = active ? (pointerType ?? '') : '';
+            if (!active) {
+              overlayTouchStartedRef.current = false;
+            }
           }}
         />
       </div>
